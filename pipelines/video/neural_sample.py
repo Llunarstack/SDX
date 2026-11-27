@@ -58,8 +58,11 @@ def load_video_dit(
             state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
             if isinstance(state, dict) and "state_dict" in state:
                 state = state["state_dict"]
-            if isinstance(state, dict) and "model" in state:
-                state = state["model"]
+            # Trainer checkpoints carry live and EMA weights; the EMA ones sample better.
+            for key in ("ema", "model"):
+                if isinstance(state, dict) and isinstance(state.get(key), dict):
+                    state = state[key]
+                    break
             model.load_state_dict(state, strict=False)
         except Exception:
             # Image DiT ckpts are not VideoDiT — keep random init for dry API smoke.

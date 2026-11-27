@@ -178,9 +178,15 @@ def VideoDiT_S_2(**kwargs) -> VideoDiT:
     return VideoDiT(dim=256, depth=6, num_heads=4, patch_size=2, **kwargs)
 
 
+def VideoDiT_XS_2(**kwargs) -> VideoDiT:
+    """Tiny VideoDiT for CPU tests of the training loop."""
+    return VideoDiT(dim=64, depth=2, num_heads=4, patch_size=2, **kwargs)
+
+
 VideoDiT_models = {
     "VideoDiT-B/2": VideoDiT_B_2,
     "VideoDiT-S/2": VideoDiT_S_2,
+    "VideoDiT-XS/2": VideoDiT_XS_2,
 }
 
 
@@ -325,7 +331,13 @@ def PermanentVideoDiT_B_2(**kwargs) -> PermanentVideoDiT:
     return PermanentVideoDiT(dim=384, depth=12, num_heads=6, patch_size=2, num_slots=12, **kwargs)
 
 
+def PermanentVideoDiT_XS_2(**kwargs) -> PermanentVideoDiT:
+    """Tiny PermanentVideoDiT for CPU tests of the training loop."""
+    return PermanentVideoDiT(dim=64, depth=2, num_heads=4, patch_size=2, num_slots=4, permanence_every=1, **kwargs)
+
+
 PermanentVideoDiT_models = {
+    "PermanentVideoDiT-XS/2": PermanentVideoDiT_XS_2,
     "PermanentVideoDiT-S/2": PermanentVideoDiT_S_2,
     "PermanentVideoDiT-B/2": PermanentVideoDiT_B_2,
 }

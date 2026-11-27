@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -1072,61 +1073,257 @@ def _style_lora_oneshot_main(argv: list[str]) -> int:
 # --- video ---------------------------------------------------------------------------------------------------------
 
 
+def _latent_files(directory: str | None) -> list[Path]:
+    """Latent ``.pt`` files in ``directory``, minus the ``<stem>.ctx.pt`` text contexts that sit beside them."""
+    if not directory:
+        return []
+    return sorted(p for p in Path(directory).glob("*.pt") if not p.name.endswith(".ctx.pt"))
+
+
+class _VideoLatentClips(Dataset):
+    """Precomputed latents as ``(clip (C, frames, H, W), context)`` pairs for VideoDiT training.
+
+    A file holds a clip ``(C, T, H, W)`` (``(1, C, T, H, W)`` is accepted) or an image ``(C, H, W)``, which becomes a
+    one-frame clip so spatial layers also learn from image data. Each read takes a fresh random ``frames`` window, so
+    epochs see different slices of long clips. The text context is the sibling ``<stem>.ctx.pt`` (pooled ``(D,)`` or
+    sequence ``(L, D)``); a missing file means zeros, the unconditional input, and ``cond_dropout`` zeroes the context
+    of that fraction of reads so the model also learns the unconditional branch CFG needs.
+    """
+
+    def __init__(self, paths: list[Path], frames: int, context_dim: int, *, cond_dropout: float = 0.0) -> None:
+        self.paths = list(paths)
+        self.frames = max(1, int(frames))
+        self.context_dim = int(context_dim)
+        self.cond_dropout = float(cond_dropout)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        path = self.paths[idx]
+        x = torch.load(path, map_location="cpu", weights_only=True).float()
+        if x.ndim == 5:
+            x = x[0]
+        if x.ndim == 3:
+            x = x[:, None]
+        if x.ndim != 4:
+            raise ValueError(f"{path}: expected a (C, T, H, W) clip or (C, H, W) image latent, got {tuple(x.shape)}")
+        t = x.shape[1]
+        if t > 1:  # images stay single frames; clips get a random window
+            if t >= self.frames:
+                start = int(torch.randint(0, t - self.frames + 1, ()))
+                x = x[:, start : start + self.frames]
+            else:
+                # ponytail: short clips are padded by holding the last frame; filter them out upstream if that hurts.
+                x = torch.cat([x, x[:, -1:].expand(-1, self.frames - t, -1, -1)], dim=1)
+        ctx_path = path.with_name(path.name[: -len(".pt")] + ".ctx.pt")
+        if ctx_path.is_file():
+            ctx = torch.load(ctx_path, map_location="cpu", weights_only=True).float()
+            if ctx.ndim not in (1, 2) or ctx.shape[-1] != self.context_dim:
+                raise ValueError(
+                    f"{ctx_path}: expected (D,) or (L, D) with D={self.context_dim}, got {tuple(ctx.shape)}"
+                )
+        else:
+            ctx = torch.zeros(self.context_dim)
+        if self.cond_dropout > 0 and float(torch.rand(())) < self.cond_dropout:
+            ctx = torch.zeros_like(ctx)
+        return x.contiguous(), ctx
+
+
+def _collate_video(batch: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stack clips; contexts stack as pooled ``(B, D)`` unless any is a sequence, then all become ``(B, L, D)``
+    padded with zeros to the longest (a pooled or zero context is a length-1 sequence)."""
+    clips = torch.stack([x for x, _ in batch])
+    ctxs = [c for _, c in batch]
+    if all(c.ndim == 1 for c in ctxs):
+        return clips, torch.stack(ctxs)
+    # ponytail: zero padding is attended to (no key mask); bucket captions by length if that matters.
+    seqs = [c[None] if c.ndim == 1 else c for c in ctxs]
+    longest = max(s.shape[0] for s in seqs)
+    return clips, torch.stack([F.pad(s, (0, 0, 0, longest - s.shape[0])) for s in seqs])
+
+
+def _cycle(loader):
+    """Endless batches from ``loader``; every pass reshuffles."""
+    while True:
+        yield from loader
+
+
+def _joint_video_batches(video_loader, image_loader, image_ratio: float, generator: torch.Generator):
+    """Endless batches drawing an image batch (T=1) with probability ``image_ratio``, else a video batch. A batch
+    is all-video or all-image because clips of different lengths cannot be stacked."""
+    videos = _cycle(video_loader) if video_loader is not None else None
+    images = _cycle(image_loader) if image_loader is not None else None
+    while True:
+        use_image = images is not None and (videos is None or float(torch.rand((), generator=generator)) < image_ratio)
+        yield next(images if use_image else videos)
+
+
+def _video_lr(step: int, *, base: float, warmup: int, total: int) -> float:
+    """Linear warmup, then cosine decay to 10% of ``base`` at ``total``."""
+    if warmup > 0 and step < warmup:
+        return base * (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / max(1, total - warmup))
+    return base * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
+def _save_video_ckpt(path: Path, payload: dict) -> None:
+    """Write via a temp file so a crash mid-save never leaves a truncated checkpoint in place of a good one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
 def _video_main(argv: list[str]) -> int:
-    """Train VideoDiT on short precomputed latent clips ``(C, T, H, W)`` (.pt files) with flow-matching v2.
-    Without clips in --latents-dir it runs on a synthetic smoke batch."""
+    """Train VideoDiT with flow matching on precomputed latent clips ``(C, T, H, W)`` (.pt), optionally mixed with
+    image latents ``(C, H, W)`` as one-frame clips (spec Phase 1: spatial foundation + image-to-video). Text
+    contexts come from sibling ``<stem>.ctx.pt`` files. Without clips or images it trains on a synthetic smoke batch.
+    Checkpoints hold ``model``, ``ema``, ``opt`` and ``step``; ``load_video_dit`` loads the EMA weights."""
     p = argparse.ArgumentParser(prog=f"{_PROG} video", description=_video_main.__doc__)
     p.add_argument("--latents-dir", type=str, required=True, help="Directory of .pt latent clips (C,T,H,W)")
+    p.add_argument("--image-latents-dir", type=str, default=None, help="Directory of .pt image latents (C,H,W)")
+    p.add_argument("--image-ratio", type=float, default=0.25, help="Fraction of steps that train on an image batch")
     p.add_argument("--out", type=str, default="results/video_dit/best.pt")
+    p.add_argument("--resume", type=str, default=None, help="Checkpoint to continue from (model, ema, opt, step)")
     p.add_argument("--model", type=str, default="PermanentVideoDiT-S/2")
-    p.add_argument("--steps", type=int, default=100, help="Optimizer steps (smoke default)")
+    p.add_argument("--steps", type=int, default=100, help="Total optimizer steps (a resumed run counts on)")
     p.add_argument("--batch", type=int, default=1)
+    p.add_argument("--frames", type=int, default=8, help="Frames per training window")
     p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--warmup-steps", type=int, default=0, help="Linear LR warmup, then cosine decay to 10%%")
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--grad-clip", type=float, default=1.0, help="Max grad norm (0 = off)")
+    p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--cond-dropout", type=float, default=0.1, help="Per-sample probability of a zero context (CFG)")
+    p.add_argument("--i2v-prob", type=float, default=0.0, help="Per-sample probability of a clean first-frame lock")
+    p.add_argument("--shift", type=float, default=3.0, help="Flow-time shift (SD3); more noise for video")
     p.add_argument("--context-dim", type=int, default=768)
     p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--save-every", type=int, default=0, help="Also checkpoint every N steps (0 = only at the end)")
+    p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--permanence-weight", type=float, default=0.1, help="Slot-memory consistency loss weight")
     p.add_argument("--dry-run", action="store_true", help="Build model + one loss step then exit")
     args = p.parse_args(argv)
 
-    from diffusion.flow_matching import flow_matching_per_sample_losses
+    import copy
+
+    from diffusion.flow_matching import flow_time_to_index, sample_flow_time
     from models.video_dit import permanence_consistency_loss
     from pipelines.video.neural_sample import load_video_dit
+    from training.loop import ema_decay_at, update_ema
 
-    device = torch.device(args.device)
+    torch.manual_seed(int(args.seed))
+    device = torch.device(_pick_device(args.device))
     permanent = "Permanent" in str(args.model)
+    use_slots = permanent and float(args.permanence_weight) > 0
     model = load_video_dit(
         None, model_name=args.model, context_dim=args.context_dim, device=device, permanent=permanent
-    )
-    model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    ).train()
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    step = 0
+    if args.resume:
+        state = torch.load(args.resume, map_location=device, weights_only=True)
+        model.load_state_dict(state["model"])
+        ema.load_state_dict(state.get("ema", state["model"]))
+        if "opt" in state:
+            opt.load_state_dict(state["opt"])
+        step = int(state.get("step", 0))
+        torch.manual_seed(int(args.seed) + step)  # fresh noise, not a replay of the first run's
+        print(f"Resumed {args.resume} at step {step}")
 
-    latent_paths = sorted(Path(args.latents_dir).glob("*.pt"))
-    if latent_paths:
-        clips = [torch.load(p, map_location=device, weights_only=True) for p in latent_paths[: args.batch]]
-        x0 = torch.stack([c if c.ndim == 4 else c[0] for c in clips], dim=0).to(device)
+    def loader(paths: list[Path]):
+        if not paths:
+            return None
+        ds = _VideoLatentClips(paths, args.frames, args.context_dim, cond_dropout=args.cond_dropout)
+        return DataLoader(
+            ds,
+            batch_size=max(1, int(args.batch)),
+            shuffle=True,
+            num_workers=max(0, int(args.num_workers)),
+            collate_fn=_collate_video,
+            pin_memory=device.type == "cuda",
+            persistent_workers=int(args.num_workers) > 0,
+        )
+
+    video_loader = loader(_latent_files(args.latents_dir))
+    image_loader = loader(_latent_files(args.image_latents_dir))
+    if video_loader is None and image_loader is None:
+        print("No latents found; training on a synthetic smoke batch.", file=sys.stderr)
+        smoke = (torch.randn(max(1, int(args.batch)), 4, args.frames, 16, 16), torch.zeros(1, args.context_dim))
+        batches = iter(lambda: smoke, None)
     else:
-        x0 = torch.randn(args.batch, 4, 8, 16, 16, device=device)
-    context = torch.randn(x0.shape[0], args.context_dim, device=device)
+        batches = _joint_video_batches(
+            video_loader, image_loader, float(args.image_ratio), torch.Generator().manual_seed(int(args.seed) + step)
+        )
 
-    for step in range(1 if args.dry_run else max(1, int(args.steps))):
+    def checkpoint() -> None:
+        _save_video_ckpt(
+            Path(args.out),
+            {
+                "model": model.state_dict(),
+                "ema": ema.state_dict(),
+                "opt": opt.state_dict(),
+                "step": step,
+                "model_name": args.model,
+                "context_dim": int(args.context_dim),
+            },
+        )
+
+    total = 1 if args.dry_run else max(1, int(args.steps))
+    autocast = torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda")
+    while step < total:
+        x0, ctx = next(batches)
+        x0, ctx = x0.to(device, non_blocking=True), ctx.to(device, non_blocking=True)
+        if ctx.shape[0] != x0.shape[0]:
+            ctx = ctx.expand(x0.shape[0], *ctx.shape[1:])
+        b, frames = x0.shape[0], x0.shape[2]
+        eps = torch.randn_like(x0)
+        t_idx = flow_time_to_index(sample_flow_time(b, logit_normal=True, shift=args.shift, device=device), 1000)
+        s = (t_idx.float() / 999.0).view(b, 1, 1, 1, 1)
+        x_t = (1.0 - s) * x0 + s * eps
+        kwargs: dict = {"context": ctx}
+        weight = torch.ones(b, 1, frames, 1, 1, device=device)
+        if args.i2v_prob > 0 and frames > 1:
+            lock = torch.rand(b, device=device) < float(args.i2v_prob)
+            if bool(lock.any()):
+                # The lock replaces frame 0 batch-wide, so unlocked rows get their own noisy frame back (a no-op).
+                kwargs["first_frame_latent"] = torch.where(lock.view(b, 1, 1, 1), x0[:, :, 0], x_t[:, :, 0])
+                weight[lock, :, 0] = 0.0  # a given frame is not a prediction
+        if use_slots:
+            kwargs["return_slots"] = True
+        for g in opt.param_groups:
+            g["lr"] = _video_lr(step, base=args.lr, warmup=args.warmup_steps, total=total)
+
+        with autocast:
+            out = model(x_t, t_idx, **kwargs)
+        slots = None
+        if isinstance(out, tuple):
+            out, slots = out
+        se = (out.float() - (eps - x0)).pow(2) * weight
+        fm = se.sum() / weight.expand_as(se).sum()
+        loss = fm
+        if slots is not None:
+            # Same forward as the denoising loss: slot trajectories should be smooth at every noise level.
+            loss = loss + float(args.permanence_weight) * permanence_consistency_loss(slots.float())
+
         opt.zero_grad(set_to_none=True)
-        loss = flow_matching_per_sample_losses(
-            model, x0, torch.randn_like(x0), 1000, {"context": context}, logit_normal=True, shift=3.0
-        ).mean()
-        if permanent and float(args.permanence_weight) > 0:
-            # Extra pass on clean latents for slot-trajectory smoothness.
-            out = model(x0, torch.zeros(x0.shape[0], device=device), context=context, return_slots=True)
-            if isinstance(out, tuple):
-                loss = loss + float(args.permanence_weight) * permanence_consistency_loss(out[1])
         loss.backward()
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
         opt.step()
-        if step % 10 == 0 or args.dry_run:
-            print(f"step={step} loss={float(loss):.6f}")
+        update_ema(ema, model, ema_decay_at(step, args.ema_decay))
+        step += 1
+        if step == 1 or step % max(1, int(args.log_every)) == 0 or step == total:
+            print(f"step={step} loss={loss.item():.6f} fm={fm.item():.6f} frames={frames}")
+        if args.save_every > 0 and step % int(args.save_every) == 0 and step < total:
+            checkpoint()
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": model.state_dict(), "model_name": args.model}, out)
-    print(f"Wrote {out}")
+    checkpoint()
+    print(f"Wrote {args.out} (step {step})")
     return 0
 
 
