@@ -118,6 +118,15 @@ def validate_train_config(cfg: TrainConfig, *, require_cuda: bool = True) -> lis
     bal = float(getattr(cfg, "bridge_aux_lambda", 0.2))
     if bal <= 0.0 or bal > 1.0:
         errors.append(f"bridge_aux_lambda must be in (0, 1], got: {bal}")
+    cfm_w = float(getattr(cfg, "contrastive_fm_weight", 0.0))
+    if cfm_w < 0 or cfm_w >= 1:
+        errors.append(f"contrastive_fm_weight must be in [0, 1), got: {cfm_w}")
+    elif cfm_w > 0 and not flow_fm:
+        warnings.append("contrastive_fm_weight only applies with flow_matching_training; ignored in VP mode")
+    if float(getattr(cfg, "dispersive_weight", 0.0)) < 0:
+        errors.append(f"dispersive_weight must be >= 0, got: {cfg.dispersive_weight}")
+    if float(getattr(cfg, "dispersive_tau", 0.5)) <= 0:
+        errors.append(f"dispersive_tau must be > 0, got: {cfg.dispersive_tau}")
 
     # Training length validation
     if cfg.passes <= 0 and cfg.max_steps <= 0 and cfg.epochs <= 0:

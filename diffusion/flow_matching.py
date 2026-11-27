@@ -74,6 +74,7 @@ def flow_matching_per_sample_losses(
     ln_std: float = 1.0,
     shift: float = 1.0,
     spectral_kwargs: dict | None = None,
+    contrastive_weight: float = 0.0,
 ) -> torch.Tensor:
     """
     Per-row velocity loss ``(B,)`` between ``model(x_t, t)`` and ``epsilon - x0``.
@@ -82,6 +83,10 @@ def flow_matching_per_sample_losses(
     :func:`sample_flow_time` (``logit_normal`` / ``shift``) and is snapped to the index grid so the timestep embedding
     and the interpolation agree exactly. ``spectral_kwargs`` (``low_sigma`` / ``high_sigma`` / ``tau_power``) swaps the
     MSE for the frequency-weighted loss of ``spectral_sfp_per_sample_loss``.
+
+    ``contrastive_weight > 0`` is contrastive flow matching (ΔFM, Stoica et al. 2025): subtract ``weight * err(v,
+    v_neg)`` where ``v_neg`` is the target of the next row in the batch (``roll`` by 1), pushing each prediction
+    away from other samples' flows for more distinct conditional outputs. The paper uses ~0.05.
     """
     if x0.shape != epsilon.shape:
         raise ValueError("x0 and epsilon must match shape")
@@ -97,9 +102,16 @@ def flow_matching_per_sample_losses(
     if out.shape != x0.shape and out.shape[1] > x0.shape[1]:
         out = out[:, : x0.shape[1]]
     target = epsilon - x0
-    if spectral_kwargs:
-        return spectral_sfp_per_sample_loss(out, target, t_idx, int(num_timesteps), **spectral_kwargs)
-    return (out - target).pow(2).flatten(1).mean(dim=1)
+
+    def err(tgt: torch.Tensor) -> torch.Tensor:
+        if spectral_kwargs:
+            return spectral_sfp_per_sample_loss(out, tgt, t_idx, int(num_timesteps), **spectral_kwargs)
+        return (out - tgt).pow(2).flatten(1).mean(dim=1)
+
+    loss = err(target)
+    if float(contrastive_weight) > 0.0 and x0.shape[0] >= 2:
+        loss = loss - float(contrastive_weight) * err(target.roll(1, dims=0))
+    return loss
 
 
 class ConsistencyFlowLoss:

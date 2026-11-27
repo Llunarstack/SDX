@@ -87,7 +87,7 @@ from utils.training.monitoring import (
     setup_logging,
     validate_train_config,
 )
-from utils.training.objectives import parse_ar_order_mix, resolve_ar_for_step
+from utils.training.objectives import DispersiveCapture, dispersive_loss, parse_ar_order_mix, resolve_ar_for_step
 from utils.training.perf import (
     configure_training_cuda_and_cpu,
     create_adamw_optimizer,
@@ -540,6 +540,12 @@ def main(cfg: TrainConfig):
                 o0,
             )
 
+    # After the EMA deepcopy (it would copy the hook) and before compile.
+    disp_w = float(getattr(cfg, "dispersive_weight", 0.0))
+    dispersive = DispersiveCapture(raw_model, int(getattr(cfg, "dispersive_block", -1))) if disp_w > 0 else None
+    if dispersive is not None:
+        logger.info("Dispersive loss on block %d (weight %g)", dispersive.block_index, disp_w)
+
     train_model = model
     if dynamic_ar_runtime and cfg.use_compile:
         logger.warning("Skipping torch.compile because dynamic AR runtime is enabled (curriculum/order-mix).")
@@ -833,6 +839,7 @@ def main(cfg: TrainConfig):
                 # Per-forward attributes of the main pass; read before any other forward overwrites them.
                 moe_aux_loss = getattr(raw_model, "moe_aux_loss", None)
                 repa_pred = getattr(raw_model, "_repa_projected", None)
+                disp_z = dispersive.pop() if dispersive is not None else None
                 if use_attn_aux:
                     from utils.training.objectives import (
                         capture_dit_block0_cross_attn,
@@ -880,6 +887,8 @@ def main(cfg: TrainConfig):
                 repa_w = float(getattr(cfg, "repa_weight", 0.0))
                 if repa_w > 0 and pixel_values is not None and repa_pred is not None:
                     loss = loss + repa_w * repa_alignment_loss(repa_pred, repa_features(pixel_values, device, cfg))
+                if disp_z is not None:
+                    loss = loss + disp_w * dispersive_loss(disp_z, float(getattr(cfg, "dispersive_tau", 0.5)))
                 loss = loss + bridge_aux_loss(cfg, diffusion, train_model, latents, model_kwargs, global_step=steps)
                 if rae_bridge is not None and z_cycle is not None:
                     cw = float(getattr(cfg, "rae_bridge_cycle_weight", 0.0))
