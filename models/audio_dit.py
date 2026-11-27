@@ -58,9 +58,10 @@ class _Attention(nn.Module):
     def forward(self, x: Tensor, kv: Tensor | None = None, pos: Tensor | None = None) -> Tensor:
         b, t, d = x.shape
         src = x if kv is None else kv
-        q = self.q_norm(self.q(x).view(b, t, self.h, -1).transpose(1, 2))
+        q = self.q(x).view(b, t, self.h, -1).transpose(1, 2)
         k, v = self.kv(src).view(b, src.shape[1], 2, self.h, -1).permute(2, 0, 3, 1, 4)
-        k = self.k_norm(k)
+        # Norms in fp32 (fp32 weights; under bf16 autocast a mixed call falls off the fused kernel), back to v's dtype.
+        q, k = self.q_norm(q.float()).to(v.dtype), self.k_norm(k.float()).to(v.dtype)
         if pos is not None:
             q, k = _rope(q, pos), _rope(k, pos)
         return self.out(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, t, d))
@@ -93,8 +94,53 @@ class AudioDiTBlock(nn.Module):
         return x + g2 * self.mlp(self.norm2(x) * (1 + sc2) + sh2)
 
 
+class ReferenceEncoder(nn.Module):
+    """Retrieved reference clips ``(B, R, 2C, F, Tr)`` (same ``STFTRepr`` as the target, any length) -> ``(B,
+    num_refs * num_tokens, D)`` cross-attention tokens.
+
+    Per clip: frame tokens, two stride-2 1-D convs (local texture over ~4 frames each), then ``num_tokens`` learned
+    queries attention-pool the clip. Slots beyond ``R`` and slots with ``keep = 0`` (reference dropout, the CFG
+    null) are zero tokens, so the context length is fixed and "no reference" is one learned state.
+    """
+
+    def __init__(self, token_dim: int, dim: int, num_refs: int, num_tokens: int, num_heads: int) -> None:
+        super().__init__()
+        self.num_refs, self.num_tokens = num_refs, num_tokens
+        self.proj = nn.Linear(token_dim, dim)
+        self.convs = nn.Sequential(
+            nn.Conv1d(dim, dim, 5, stride=2, padding=2),
+            nn.GELU(),
+            nn.Conv1d(dim, dim, 5, stride=2, padding=2),
+            nn.GELU(),
+        )
+        self.queries = nn.Parameter(torch.randn(num_tokens, dim) * 0.02)
+        self.pool = _Attention(dim, num_heads)
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, reference: Tensor | None, keep: Tensor | None, like: Tensor) -> Tensor:
+        """``keep`` ``(B, R)`` 0/1 per slot; ``like`` supplies batch size, dtype and device."""
+        b, d = like.shape[0], like.shape[-1]
+        out = like.new_zeros(b, self.num_refs, self.num_tokens, d)
+        if reference is not None:
+            _, r, c, f, tr = reference.shape
+            if r > self.num_refs:
+                raise ValueError(f"got {r} references, model holds {self.num_refs}")
+            h = self.proj(reference.reshape(b * r, c * f, tr).transpose(1, 2).to(like.dtype))
+            h = self.convs(h.transpose(1, 2)).transpose(1, 2)
+            tok = self.norm(self.pool(self.queries[None].expand(b * r, -1, -1).to(h.dtype), kv=h))
+            tok = tok.view(b, r, self.num_tokens, d)
+            if keep is not None:
+                tok = tok * keep[:, :r, None, None].to(tok.dtype)
+            out = torch.cat([tok.to(out.dtype), out[:, r:]], dim=1)
+        return out.reshape(b, self.num_refs * self.num_tokens, d)
+
+
 class AudioDiT(nn.Module):
-    """Velocity predictor over ``(B, 2C, F, T)`` complex-STFT representations; output has the input's shape."""
+    """x0 predictor over ``(B, 2C, F, T)`` complex-STFT representations; output has the input's shape.
+
+    ``num_refs > 0`` adds a :class:`ReferenceEncoder`: up to ``num_refs`` retrieved clips become ``ref_tokens`` tokens
+    each, appended to the cross-attention context (retrieval-augmented generation: timbre, texture and room sound
+    borrowed from real recordings)."""
 
     def __init__(
         self,
@@ -105,16 +151,19 @@ class AudioDiT(nn.Module):
         num_heads: int = 6,
         context_dim: int | None = None,
         mlp_ratio: float = 4.0,
+        num_refs: int = 0,
+        ref_tokens: int = 8,
     ) -> None:
         super().__init__()
         self.in_channels, self.freq_bins, self.context_dim = in_channels, freq_bins, context_dim
+        self.num_refs = int(num_refs)
         token_dim = in_channels * freq_bins
         self.proj_in = nn.Linear(token_dim, dim)
         self.t_embed = nn.Sequential(nn.Linear(dim, dim), nn.SiLU(), nn.Linear(dim, dim))
         self.context_proj = nn.Linear(context_dim, dim) if context_dim else None
-        self.blocks = nn.ModuleList(
-            [AudioDiTBlock(dim, num_heads, mlp_ratio, context=bool(context_dim)) for _ in range(depth)]
-        )
+        self.ref_encoder = ReferenceEncoder(token_dim, dim, num_refs, ref_tokens, num_heads) if num_refs else None
+        cross = bool(context_dim) or bool(num_refs)
+        self.blocks = nn.ModuleList([AudioDiTBlock(dim, num_heads, mlp_ratio, context=cross) for _ in range(depth)])
         self.norm_out = nn.LayerNorm(dim, elementwise_affine=False)
         self.ada_out = nn.Linear(dim, 2 * dim)
         self.proj_out = nn.Linear(dim, token_dim)
@@ -122,9 +171,18 @@ class AudioDiT(nn.Module):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
 
-    def forward(self, x: Tensor, t: Tensor, *, context: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        t: Tensor,
+        *,
+        context: Tensor | None = None,
+        reference: Tensor | None = None,
+        reference_keep: Tensor | None = None,
+    ) -> Tensor:
         """Predicted clean ``x0`` for noisy ``x`` ``(B, 2C, F, T)``; ``t`` flow-time indices ``(B,)`` on the 0..999
-        grid; ``context`` pooled ``(B, Dc)`` or sequence ``(B, L, Dc)``."""
+        grid; ``context`` pooled ``(B, Dc)`` or sequence ``(B, L, Dc)``; ``reference`` ``(B, R, 2C, F, Tr)`` encoded
+        reference clips with optional ``reference_keep`` ``(B, R)`` (0 = absent / dropped)."""
         b, c, f, frames = x.shape
         tokens = self.proj_in(x.reshape(b, c * f, frames).transpose(1, 2))
         cond = self.t_embed(timestep_embedding(t, tokens.shape[-1]).to(tokens.dtype))
@@ -132,6 +190,9 @@ class AudioDiT(nn.Module):
         if context is not None and self.context_proj is not None:
             cond = cond + self.context_proj(context.mean(dim=1) if context.ndim == 3 else context)
             ctx = self.context_proj(context) if context.ndim == 3 else None
+        if self.ref_encoder is not None:
+            ref = self.ref_encoder(reference, reference_keep, tokens)
+            ctx = ref if ctx is None else torch.cat([ctx, ref.to(ctx.dtype)], dim=1)
         pos = torch.arange(frames, device=x.device)
         for block in self.blocks:
             tokens = block(tokens, cond, pos, ctx)
@@ -174,11 +235,12 @@ def mr_stft_loss(pred: Tensor, target: Tensor, fft_sizes: tuple[int, ...] = (512
 
 
 def predict_velocity(
-    model: nn.Module, x_t: Tensor, t_idx: Tensor, *, context: Tensor | None = None, num_timesteps: int = 1000
+    model: nn.Module, x_t: Tensor, t_idx: Tensor, num_timesteps: int = 1000, **cond
 ) -> tuple[Tensor, Tensor]:
     """``(v, x0_hat)`` in float32: ``v = (x_t - x0_hat) / s`` with ``s`` floored at 0.05 (JiT's clip), which keeps
-    the near-clean end, where ``v`` is pure noise and unpredictable, from dominating the loss by ``1/s^2``."""
-    x0_hat = model(x_t, t_idx, context=context).float()
+    the near-clean end, where ``v`` is pure noise and unpredictable, from dominating the loss by ``1/s^2``. ``cond``
+    goes to the model (``context``, ``reference``, ``reference_keep``)."""
+    x0_hat = model(x_t, t_idx, **cond).float()
     s = (t_idx.float() / float(num_timesteps - 1)).clamp_min(0.05).view(-1, *([1] * (x_t.dim() - 1)))
     return (x_t.float() - x0_hat) / s, x0_hat
 
@@ -188,6 +250,8 @@ def audio_flow_loss(
     x0: Tensor,
     *,
     context: Tensor | None = None,
+    reference: Tensor | None = None,
+    reference_keep: Tensor | None = None,
     repr=None,
     spectral_weight: float = 0.0,
     num_timesteps: int = 1000,
@@ -208,7 +272,8 @@ def audio_flow_loss(
     st = (t_idx.float() / float(num_timesteps - 1)).view(-1, 1, 1, 1)
     eps = torch.randn_like(x0)
     x_t = (1.0 - st) * x0 + st * eps
-    v, x0_hat = predict_velocity(model, x_t, t_idx, context=context, num_timesteps=num_timesteps)
+    cond = {"context": context, "reference": reference, "reference_keep": reference_keep}
+    v, x0_hat = predict_velocity(model, x_t, t_idx, num_timesteps, **cond)
     flow = (v - (eps - x0).float()).pow(2).flatten(1).mean(dim=1).mean()
     logs = {"flow": float(flow.detach())}
     loss = flow
@@ -228,6 +293,7 @@ def euler_sample(
     shape: tuple[int, ...],
     *,
     context: Tensor | None = None,
+    reference: Tensor | None = None,
     steps: int = 50,
     cfg_scale: float = 1.0,
     shift: float = 1.0,
@@ -236,23 +302,32 @@ def euler_sample(
     device: torch.device | str = "cpu",
 ) -> Tensor:
     """Integrate ``dx/ds = v`` from noise (``s = 1``) to data (``s = 0``) with Euler steps on the SD3-shifted
-    grid. ``cfg_scale > 1`` with a context mixes ``v_uncond + w (v_cond - v_uncond)``, the null being zero context."""
+    grid. ``cfg_scale > 1`` mixes ``v_uncond + w (v_cond - v_uncond)``; the unconditional branch drops both the text
+    context (zeros) and the references (``reference_keep = 0``), the nulls the trainer's dropout teaches."""
     from diffusion.schedules import time_shift
 
     x = torch.randn(shape, generator=generator, device="cpu").to(device)
     grid = torch.linspace(1.0, 0.0, int(steps) + 1)
     if float(shift) != 1.0:
         grid = time_shift(grid, float(shift))
-    guided = context is not None and float(cfg_scale) != 1.0
-    ctx = torch.cat([context, torch.zeros_like(context)]) if guided else context
+    b = shape[0]
+    guided = (context is not None or reference is not None) and float(cfg_scale) != 1.0
+    cond: dict = {"context": context, "reference": reference}
+    if guided:
+        keep = torch.ones(b, reference.shape[1], device=device) if reference is not None else None
+        cond = {
+            "context": torch.cat([context, torch.zeros_like(context)]) if context is not None else None,
+            "reference": torch.cat([reference, reference]) if reference is not None else None,
+            "reference_keep": torch.cat([keep, torch.zeros_like(keep)]) if keep is not None else None,
+        }
     for i in range(int(steps)):
         s, s_next = float(grid[i]), float(grid[i + 1])
-        t_idx = torch.full((shape[0],), round(s * (num_timesteps - 1)), device=device, dtype=torch.long)
+        t_idx = torch.full((b,), round(s * (num_timesteps - 1)), device=device, dtype=torch.long)
         if guided:
             xx, tt = torch.cat([x, x]), torch.cat([t_idx, t_idx])
-            v_c, v_u = predict_velocity(model, xx, tt, context=ctx, num_timesteps=num_timesteps)[0].chunk(2)
+            v_c, v_u = predict_velocity(model, xx, tt, num_timesteps, **cond)[0].chunk(2)
             v = v_u + float(cfg_scale) * (v_c - v_u)
         else:
-            v = predict_velocity(model, x, t_idx, context=ctx, num_timesteps=num_timesteps)[0]
+            v = predict_velocity(model, x, t_idx, num_timesteps, **cond)[0]
         x = x + (s_next - s) * v
     return x

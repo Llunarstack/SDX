@@ -105,6 +105,8 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 
 | File | Description |
 |------|-------------|
+| [utils/audio/sound_library.py](../utils/audio/sound_library.py) | Local sound library (numpy): WAV index with captions, provenance and acoustic embeddings; BM25 / cosine / mixed lookup, the `SoundSource` hook. |
+| [utils/audio/wav.py](../utils/audio/wav.py) | WAV read (resample, channel match) / write (16-bit PCM) via scipy. |
 | [utils/agentic/agent.py](../utils/agentic/agent.py) | Agentic image generation: plan -> tool -> verify -> reflect -> evolve (GenEvolve trajectories, VisionCreator UTPC planning, Act-Reflect-Think-Act)… |
 | [utils/agentic/interview.py](../utils/agentic/interview.py) | Pre-generation interview (questions, reference requests, pose/place defaults, one-at-a-time flow) and post-generation critique into a targeted fix… |
 | [utils/agentic/quality_loop.py](../utils/agentic/quality_loop.py) | Quality loops around sample.py: multi-candidate ensembles and composite ranking, TF-IDF prompt enrichment, self-correction and quality gates, and t… |
@@ -126,7 +128,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [utils/ideas/kernels.py](../utils/ideas/kernels.py) | Image kernels for the ideas: Rust (`sdx_rs`) when built, NumPy fallback otherwise. |
 | [utils/generation/tiled.py](../utils/generation/tiled.py) | MultiDiffusion-style tiled denoising: a model proxy that predicts large latents as overlapping native-size tiles blended with cosine weights (hires-fix, outpaint). |
 | [utils/modeling/architecture.py](../utils/modeling/architecture.py) | DiT architecture helpers: variant profiling, block-AR conditioning for the ViT scorer, training-free block caches and the 2026 architecture theme map. |
-| [utils/modeling/audio_stft.py](../utils/modeling/audio_stft.py) | Exactly invertible, magnitude-compressed complex-STFT representation for AudioDiT, plus WAV read/write. |
+| [utils/modeling/audio_stft.py](../utils/modeling/audio_stft.py) | Exactly invertible, magnitude-compressed complex-STFT representation for AudioDiT. |
 | [utils/modeling/checkpoints.py](../utils/modeling/checkpoints.py) | DiT checkpoint loading, checkpoint diffs / LoRA extraction, and the LoRA bank registry. |
 | [utils/modeling/encoders.py](../utils/modeling/encoders.py) | Text-encoder bundles (T5 / triple / penta), their readiness checks and caption routing, and the training/sampling autoencoder. |
 | [utils/modeling/hf_loaders.py](../utils/modeling/hf_loaders.py) | Lazy Hugging Face model loaders (captioners, OCR, depth, detectors, reward scorers), the reward panel and ControlNet control-map helpers. |
@@ -216,6 +218,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [scripts/tools/agentic.py](../scripts/tools/agentic.py) | Agentic image generation and planning: generate, roles, evolve, flywheel, stills, perfect, visual-brain. |
 | [scripts/tools/bench.py](../scripts/tools/bench.py) | Checkpoint benchmarks and sample.py sweeps: suite, history, prompts, seeds, gallery. |
 | [scripts/tools/book.py](../scripts/tools/book.py) | Book/comic run helpers: manifest check, prompt audit, scene split, visual-memory patch. |
+| [scripts/tools/sound_lookup.py](../scripts/tools/sound_lookup.py) | `sound_lookup` CLI: search a local WAV library by text and/or example; prints scores, license and attribution. |
 | [scripts/tools/captions.py](../scripts/tools/captions.py) | Caption tools for JSONL training manifests: normalize, hygiene, lint, and coverage reports. |
 | [scripts/tools/ckpt.py](../scripts/tools/ckpt.py) | Checkpoint / model inspection and export commands. |
 | [scripts/tools/danbooru.py](../scripts/tools/danbooru.py) | Danbooru tag vocabulary: fetch -> split general tags into buckets -> merge one categorized TSV. |

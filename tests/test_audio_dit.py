@@ -142,8 +142,8 @@ def test_synthetic_smoke_batch_without_data(tmp_path):
     ckpt = tmp_path / "s.pt"
     args = ["--model", "AudioDiT-tiny", "--steps", "2", "--batch", "3", "--clip-seconds", "0.2", "--channels", "2"]
     assert train_main([*args, "--context-dim", "0", "--device", "cpu", "--out", str(ckpt)]) == 0
-    model, rep, ctx_dim = load_audio_dit(ckpt)
-    assert ctx_dim is None and rep.channels == 2
+    model, rep, meta = load_audio_dit(ckpt)
+    assert meta["context_dim"] is None and meta["num_refs"] == 0 and rep.channels == 2
     wav = generate_audio(model, rep, 0.3, steps=2)
     assert wav.shape == (2, int(0.3 * SR)) and float(wav.abs().max()) <= 0.95 + 1e-6
 
