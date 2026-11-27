@@ -87,6 +87,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [models/conditioning.py](../models/conditioning.py) | Extra conditioning inputs for the DiTs. |
 | [models/dit.py](../models/dit.py) | Class-conditional Diffusion Transformer (Peebles & Xie, "Scalable Diffusion Models with Transformers") and the |
 | [models/dit_text.py](../models/dit_text.py) | DiT with text conditioning — the text-to-image denoiser (PixArt-style). |
+| [models/audio_dit.py](../models/audio_dit.py) | AudioDiT: text-conditioned flow-matching DiT over the complex STFT (frame tokens, RoPE, x-prediction), multi-resolution STFT loss, Euler + CFG sampler. |
 | [models/dit_variants.py](../models/dit_variants.py) | Alternative DiT trunks. |
 | [models/lora.py](../models/lora.py) | LoRA / DoRA / LyCORIS adapter loading for DiT-style Linear layers. |
 | [models/video_dit.py](../models/video_dit.py) | Video denoiser for ``pipelines/video``: a factorized spatiotemporal DiT (STDiT, as in CogVideoX / Open-Sora). |
@@ -125,6 +126,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [utils/ideas/kernels.py](../utils/ideas/kernels.py) | Image kernels for the ideas: Rust (`sdx_rs`) when built, NumPy fallback otherwise. |
 | [utils/generation/tiled.py](../utils/generation/tiled.py) | MultiDiffusion-style tiled denoising: a model proxy that predicts large latents as overlapping native-size tiles blended with cosine weights (hires-fix, outpaint). |
 | [utils/modeling/architecture.py](../utils/modeling/architecture.py) | DiT architecture helpers: variant profiling, block-AR conditioning for the ViT scorer, training-free block caches and the 2026 architecture theme map. |
+| [utils/modeling/audio_stft.py](../utils/modeling/audio_stft.py) | Exactly invertible, magnitude-compressed complex-STFT representation for AudioDiT, plus WAV read/write. |
 | [utils/modeling/checkpoints.py](../utils/modeling/checkpoints.py) | DiT checkpoint loading, checkpoint diffs / LoRA extraction, and the LoRA bank registry. |
 | [utils/modeling/encoders.py](../utils/modeling/encoders.py) | Text-encoder bundles (T5 / triple / penta), their readiness checks and caption routing, and the training/sampling autoencoder. |
 | [utils/modeling/hf_loaders.py](../utils/modeling/hf_loaders.py) | Lazy Hugging Face model loaders (captioners, OCR, depth, detectors, reward scorers), the reward panel and ControlNet control-map helpers. |
@@ -183,6 +185,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [pipelines/book_comic/prompt_lexicon.py](../pipelines/book_comic/prompt_lexicon.py) | Prompt snippets, negative add-ons, and aspect hints for book/comic/manga workflows. |
 | [pipelines/book_comic/render.py](../pipelines/book_comic/render.py) | Book page rendering: sample.py flag assembly, page prompts, dual-model preflight, on-disk project |
 | [pipelines/book_comic/scripts/generate_book.py](../pipelines/book_comic/scripts/generate_book.py) | Book / comic / manga workflow generator. |
+| [pipelines/audio/audio_dit.py](../pipelines/audio/audio_dit.py) | AudioDiT trainer (`trainers audio`: WAV dir + `.ctx.pt` contexts, EMA, resume, bf16) and sampler (`audio_generate`). |
 | [pipelines/book_comic/scripts/prepare_and_train_book.py](../pipelines/book_comic/scripts/prepare_and_train_book.py) | End-to-end book dataset prep + training launcher. |
 | [pipelines/book_comic/scripts/train_book_model.py](../pipelines/book_comic/scripts/train_book_model.py) | Book/comic/manga training launcher around root ``train.py``. |
 | [pipelines/book_comic/story.py](../pipelines/book_comic/story.py) | Book prompt planning: text continuity, challenging content packs, style fusion/authenticity, |
