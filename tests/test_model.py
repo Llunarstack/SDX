@@ -1625,3 +1625,26 @@ def test_lora_bank_save_load(tmp_path: Path):
     loaded = LoRABank.load(idx)
     assert "anime" in loaded.styles
     assert loaded.styles["anime"].default_scale == 0.6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the xformers branch only runs on CUDA tensors")
+def test_xformers_failure_falls_back_to_sdpa_once_with_a_one_line_warning(monkeypatch):
+    import models.attention as attn
+
+    class _Unsupported:  # stands in for an xformers build that rejects this GPU (e.g. sm_120)
+        @staticmethod
+        def memory_efficient_attention(*a, **k):
+            raise NotImplementedError("No operator found\n  fa2F: too new\n  cutlassF: too new")
+
+    monkeypatch.setattr(attn, "xops", _Unsupported, raising=False)
+    monkeypatch.setattr(attn, "_XFORMERS_AVAILABLE", True)
+    monkeypatch.setattr(attn, "_XFORMERS_DISABLED", False)
+    q, k, v = (torch.randn(2, 16, 2, 8, device="cuda") for _ in range(3))
+    with pytest.warns(RuntimeWarning) as rec:
+        out = attn.memory_efficient_attention(q, k, v)
+    ref = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+    assert torch.equal(out, ref) and attn._XFORMERS_DISABLED
+    assert len(rec) == 1 and "\n" not in str(rec[0].message) and "No operator found" in str(rec[0].message)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        attn.memory_efficient_attention(q, k, v)  # disabled now: straight to SDPA, no second warning

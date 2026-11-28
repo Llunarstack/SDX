@@ -72,8 +72,15 @@ def memory_efficient_attention(
         try:
             return xops.memory_efficient_attention(q, k, v, attn_bias=attn_mask, scale=scale)
         except Exception as exc:  # any xformers failure: fall back to SDPA for the rest of the run
+            # Expected on GPUs newer than the xformers build (e.g. sm_120 / RTX 50xx); SDPA picks flash or
+            # memory-efficient kernels itself. Only the first line: xformers lists every rejected operator.
             _XFORMERS_DISABLED = True
-            warnings.warn(f"xformers attention failed ({exc!r}); using PyTorch SDPA.", RuntimeWarning, stacklevel=2)
+            first = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+            warnings.warn(
+                f"xformers attention unavailable ({type(exc).__name__}: {first}); using PyTorch SDPA.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=scale)
