@@ -285,6 +285,24 @@ def test_artifact_metrics_score_each_synthetic_defect_worse_than_clean() -> None
     assert critics.score_decoder_grid(seams) < critics.score_decoder_grid(clean)
 
 
+def test_degrid_removes_patch_seams_without_stamping_a_grid_on_clean_images() -> None:
+    """The seam fix (``natural.degrid``) measured with ``grid_z``: on 16 px patch seams it brings the grid back to
+    clean levels, and on clean content it stays under the critic's no-grid threshold (z <= 6)."""
+    from utils.quality.natural import degrid
+
+    yy, xx = np.mgrid[:256, :256]
+    for seed in range(3):
+        chans = [cv2.GaussianBlur(_pink(seed=3 * seed + c), (0, 0), 3.0) * 0.5 + m for c, m in enumerate((60, 50, 40))]
+        clean = np.clip(np.stack(chans, -1), 0, 255)
+        seams = np.clip(clean + 4.0 * ((yy % 16 == 0) | (xx % 16 == 0))[..., None], 0, 255)
+
+        def grid_z(img: np.ndarray) -> float:
+            return critics.artifact_metrics(np.rint(img).astype(np.uint8))["grid_z"]
+
+        assert grid_z(seams) > 500 and grid_z(degrid(seams, 1.0, 0)) < 6
+        assert grid_z(degrid(clean, 1.0, 0)) < 6
+
+
 def test_blur_reads_as_oversmoothed_and_steep() -> None:
     sharp, waxy = _rgb(_pink(seed=8)), _rgb(cv2.GaussianBlur(_pink(seed=8), (0, 0), 1.5))
     assert critics.score_oversmoothing(sharp) > critics.score_oversmoothing(waxy)
