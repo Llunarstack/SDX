@@ -10,7 +10,8 @@ with the same resolution shift (``flow_shift`` + ``flow_shift_ref_hw``) used her
 
 Training auxiliaries shared with the VP objective: Spectral Flow Prediction (``spectral_sfp_per_sample_loss``,
 an FFT-weighted MSE whose radial weights move from low to high frequencies as noise falls) and the
-latent-bridge regularizer (``bridge_aux_vp_loss`` on shuffle-paired latent mixes).
+latent-bridge regularizer (``bridge_aux_vp_loss`` on shuffle-paired latent mixes). Flow only: contrastive flow
+matching (``contrastive_weight`` of :func:`flow_matching_per_sample_losses`).
 """
 
 from __future__ import annotations
@@ -21,6 +22,9 @@ import torch
 import torch.nn as nn
 
 from .schedules import time_shift
+
+if TYPE_CHECKING:
+    from diffusion.gaussian_diffusion import GaussianDiffusion
 
 
 def sample_flow_time(
@@ -244,10 +248,6 @@ def spectral_sfp_per_sample_loss(
     return (power * wb).mean(dim=1).sum(dim=(-2, -1))
 
 
-if TYPE_CHECKING:
-    from diffusion.gaussian_diffusion import GaussianDiffusion
-
-
 def shuffle_pair_latents(latents: torch.Tensor) -> torch.Tensor:
     """Permute the batch so (for ``B >= 2``) the permutation is never the identity."""
     b = latents.shape[0]
@@ -297,6 +297,8 @@ __all__ = [
     "flow_time_to_index",
     "sample_flow_time",
     "shift_timestep_indices",
+    "spectral_sfp_per_sample_loss",
+    "time_frequency_weights",
     "bridge_aux_vp_loss",
     "shuffle_pair_latents",
 ]

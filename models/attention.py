@@ -51,7 +51,8 @@ def memory_efficient_attention(
     """Attention on ``(B, N, H, D)`` tensors, returning ``(B, N, H, D)``; other ranks go straight to SDPA.
 
     ``attn_mask``: additive ``(N, N)`` / ``(B, N, N)`` tensor or an xformers ``AttentionBias``. Unmasked CUDA
-    calls blend in linear attention when a linear fraction is set; xformers is tried before SDPA.
+    calls blend in linear attention when a linear fraction is set; xformers is tried before SDPA and skipped for
+    the rest of the process after its first failure (e.g. no kernels for the GPU), so SDPA is the fallback.
     """
     if q.dim() != 4:
         return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=scale)

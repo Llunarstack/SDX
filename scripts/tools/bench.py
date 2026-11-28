@@ -669,6 +669,10 @@ def _mean(vals: list[float]) -> float | None:
     return float(np.mean(vals)) if vals else None
 
 
+# ``critics.artifact_metrics`` keys as ``_score_image`` reports them; lower is better for each.
+_ARTIFACT_KEYS = ("artifact_grid_z", "artifact_clipped_frac", "artifact_chroma_p99", "artifact_flat_noise")
+
+
 def _summarize_ablation(rows: list[dict[str, Any]], baseline: str) -> dict[str, Any]:
     """Per variant: mean composite, per-category delta and paired win-rate vs ``baseline``, seconds, slowdown, VRAM."""
     by_var: dict[str, dict[tuple[str, int], dict[str, Any]]] = {}
@@ -712,10 +716,6 @@ def _summarize_ablation(rows: list[dict[str, Any]], baseline: str) -> dict[str, 
             },
         }
     return out
-
-
-# ``critics.artifact_metrics`` keys as ``_score_image`` reports them; lower is better for each.
-_ARTIFACT_KEYS = ("artifact_grid_z", "artifact_clipped_frac", "artifact_chroma_p99", "artifact_flat_noise")
 
 
 def _fmt(v: Any, spec: str = ".3f") -> str:

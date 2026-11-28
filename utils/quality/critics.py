@@ -1,4 +1,7 @@
-"""Image critics: AI-look tells, art direction, human-likeness, scene physics, hands, counts, contact shadows, seed variation, and training-manifest curation filters."""
+"""Image critics: AI-look tells, art direction, human-likeness, scene physics, hands, counts, contact shadows, seed variation, and training-manifest curation filters.
+
+``artifact_metrics`` exposes the raw, unsaturated statistics behind the grid / saturation / noise critics for A/B runs.
+"""
 
 from __future__ import annotations
 

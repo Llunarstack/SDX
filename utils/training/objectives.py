@@ -1,4 +1,5 @@
-"""Per-step training schedules and objectives: block-AR and timestep curricula, OT noise pairing, part-aware captions and grounding losses."""
+"""Per-step training schedules and objectives: block-AR and timestep curricula, OT noise pairing, part-aware captions,
+grounding losses, and the dispersive representation loss (``dispersive_loss`` + ``DispersiveCapture`` hook)."""
 
 from __future__ import annotations
 
