@@ -83,11 +83,14 @@ def sample_video_latents(
     identity: torch.Tensor | None = None,
     seed: int = 0,
     device: str | torch.device = "cpu",
+    num_timesteps: int = 1000,
 ) -> torch.Tensor:
     """
     Euler flow-matching denoise of ``(1, C, T, H, W)`` latents.
 
-    Compatible with ``flow_matching`` training; no VAE decode here.
+    Matches ``flow_matching_per_sample_losses``: ``x_s = (1 - s) x0 + s eps`` with ``s = t_idx / (num_timesteps - 1)``,
+    so sampling starts at pure noise (s=1), steps down to s=0 along ``v = eps - x0``, and feeds the model the same
+    integer timestep index it saw in training. No VAE decode here.
     """
     device = torch.device(device)
     c = int(getattr(model, "in_channels", 4))
@@ -113,10 +116,12 @@ def sample_video_latents(
     kwargs: dict[str, Any] = {"context": context, "first_frame_latent": first_frame_latent}
     if hasattr(model, "id_bank") and identity is not None:
         kwargs["identity"] = identity.to(device)
-    ts = torch.linspace(0.0, 1.0, steps + 1).tolist()
-    for t0, t1 in zip(ts[:-1], ts[1:], strict=True):
-        v = model(x, torch.full((1,), t0, device=device), **kwargs)
-        x = x + (t1 - t0) * v
+    # Snap the s grid to integer indices (as training does) so the step size and the timestep the model sees agree.
+    denom = max(int(num_timesteps) - 1, 1)
+    idx = [round(s * denom) for s in torch.linspace(1.0, 0.0, steps + 1).tolist()]
+    for i0, i1 in zip(idx[:-1], idx[1:], strict=True):
+        v = model(x, torch.full((1,), i0, device=device, dtype=torch.long), **kwargs)
+        x = x + ((i1 - i0) / denom) * v
     return x
 
 

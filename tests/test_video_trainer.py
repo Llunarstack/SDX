@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 from diffusion.flow_matching import flow_time_to_index
-from pipelines.video.neural_sample import load_video_dit
+from pipelines.video.neural_sample import load_video_dit, sample_video_latents
 from scripts.tools.trainers import (
     _collate_video,
     _joint_video_batches,
@@ -217,3 +217,24 @@ def test_overfit_two_clips_drives_loss_down(tmp_path: Path):
     # Measured on CPU: 2.38 -> 1.03, swapped 2.71 (500 steps reach 0.52); a tiny model memorizing white noise.
     assert after < 0.55 * before
     assert swapped > 2.0 * after  # it learned which clip each context names, not just the data mean
+
+
+def test_sampler_runs_noise_to_clean_with_training_timesteps():
+    """Oracle velocity for a single clean clip: a sampler that starts at noise (s=1) and steps to s=0 with the
+    trainer's integer timestep indices lands exactly on it; the old 0 -> 1 float loop could not."""
+    x0 = torch.randn(1, 4, 3, 8, 8, generator=torch.Generator().manual_seed(1))
+    seen = []
+
+    class Oracle(torch.nn.Module):
+        in_channels = 4
+
+        def forward(self, x, t, **_):
+            seen.append(t)
+            s = t.float() / 999.0
+            return (x - x0) / s.clamp_min(1e-6).view(-1, 1, 1, 1, 1)
+
+    out = sample_video_latents(Oracle(), frames=3, height=8, width=8, steps=6)
+    assert torch.allclose(out, x0, atol=1e-5)
+    assert all(t.dtype == torch.long for t in seen)
+    ids = [int(t) for t in seen]
+    assert ids[0] == 999 and len(ids) == 6 and all(a > b > 0 for a, b in zip(ids, ids[1:], strict=False))
