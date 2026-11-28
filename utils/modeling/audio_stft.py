@@ -64,29 +64,74 @@ class STFTRepr:
     def _window(self, device: torch.device) -> Tensor:
         return torch.hann_window(self.n_fft, device=device)
 
-    def encode(self, wav: Tensor) -> Tensor:
-        """``(B, C, N)`` float waveform in [-1, 1] -> ``(B, 2C, F, frames)``, channels ordered ``[c0.re, c0.im, ...]``."""
+    # --- complex spectrum <-> waveform (exact pair: center=True, Hann at 75% overlap satisfies NOLA) ---
+
+    def stft(self, wav: Tensor) -> Tensor:
+        """``(B, C, N)`` waveform -> complex spectrum ``(B, C, F, frames)``."""
         b, c, n = wav.shape
-        if c != self.channels:
-            raise ValueError(f"expected {self.channels} channels, got {c}")
         x = torch.stft(
             wav.reshape(b * c, n).float(), self.n_fft, self.hop, window=self._window(wav.device), return_complex=True
         )
-        mag = x.abs()
+        return x.reshape(b, c, *x.shape[1:])
+
+    def istft(self, spec: Tensor, length: int | None = None) -> Tensor:
+        """Complex spectrum ``(B, C, F, frames)`` -> ``(B, C, N)`` with ``N = (frames - 1) * hop`` unless given."""
+        b, c, f, t = spec.shape
+        n = self.num_samples(t) if length is None else int(length)
+        wav = torch.istft(spec.reshape(b * c, f, t), self.n_fft, self.hop, window=self._window(spec.device), length=n)
+        return wav.reshape(b, c, n)
+
+    # --- complex spectrum <-> compressed real representation ---
+
+    def from_spectrum(self, spec: Tensor) -> Tensor:
+        """``(B, C, F, T)`` complex -> ``(B, 2C, F, T)`` real ``scale * |X|^alpha * e^{i angle X}``, ordered
+        ``[c0.re, c0.im, c1.re, ...]``."""
+        b, c, f, t = spec.shape
+        mag = spec.abs()
         # |X|^(alpha-1) blows up at exact zeros; there X = 0 so the compressed value is 0 too.
         gain = torch.where(mag > 0, mag.clamp_min(1e-30).pow(self.alpha - 1.0), torch.zeros_like(mag))
-        y = torch.view_as_real(x * (gain * self.scale))  # (B*C, F, T, 2)
-        f, t = y.shape[1], y.shape[2]
-        return y.reshape(b, c, f, t, 2).permute(0, 1, 4, 2, 3).reshape(b, 2 * c, f, t)
+        y = torch.view_as_real(spec * (gain * self.scale))  # (B, C, F, T, 2)
+        return y.permute(0, 1, 4, 2, 3).reshape(b, 2 * c, f, t)
+
+    def to_spectrum(self, rep: Tensor) -> Tensor:
+        """Inverse of :meth:`from_spectrum` (differentiable): ``X = Y |Y|^(1/alpha - 1) / scale^(1/alpha)``."""
+        b, c2, f, t = rep.shape
+        y = torch.view_as_complex(rep.float().reshape(b, c2 // 2, 2, f, t).permute(0, 1, 3, 4, 2).contiguous())
+        p = 1.0 / self.alpha - 1.0
+        # p = 1 at alpha 0.5: plain |Y|, whose gradient is finite at 0 (torch uses sgn(0) = 0).
+        return y * (y.abs() if p == 1.0 else y.abs().pow(p)) / (self.scale ** (1.0 / self.alpha))
+
+    # --- the representation the model sees ---
+
+    def encode(self, wav: Tensor) -> Tensor:
+        """``(B, C, N)`` float waveform in [-1, 1] -> ``(B, 2C, F, frames)``."""
+        if wav.shape[1] != self.channels:
+            raise ValueError(f"expected {self.channels} channels, got {wav.shape[1]}")
+        return self.from_spectrum(self.stft(wav))
 
     def decode(self, rep: Tensor, length: int | None = None) -> Tensor:
         """Inverse of :meth:`encode` (differentiable): ``(B, 2C, F, frames)`` -> ``(B, C, N)``."""
-        b, c2, f, t = rep.shape
-        c = c2 // 2
-        y = torch.view_as_complex(rep.float().reshape(b, c, 2, f, t).permute(0, 1, 3, 4, 2).contiguous())
-        p = 1.0 / self.alpha - 1.0
-        # p = 1 at alpha 0.5: plain |Y|, whose gradient is finite at 0 (torch uses sgn(0) = 0).
-        x = y * (y.abs() if p == 1.0 else y.abs().pow(p)) / (self.scale ** (1.0 / self.alpha))
-        n = self.num_samples(t) if length is None else int(length)
-        wav = torch.istft(x.reshape(b * c, f, t), self.n_fft, self.hop, window=self._window(rep.device), length=n)
-        return wav.reshape(b, c, n)
+        return self.istft(self.to_spectrum(rep), length)
+
+    # --- consistency (phasiness) ---
+
+    def inconsistency(self, rep: Tensor) -> Tensor:
+        """``(B,)`` relative magnitude error ``|| |STFT(iSTFT(X))| - |X| || / ||X||`` of a predicted spectrum.
+
+        A real signal's STFT is consistent (0 up to float error). A predicted one usually is not: overlapping
+        frames disagree about phase, and the inverse averages them, which loses energy and sounds phasey/metallic.
+        """
+        spec = self.to_spectrum(rep)
+        again = self.stft(self.istft(spec))
+        return (again.abs() - spec.abs()).flatten(1).norm(dim=1) / spec.abs().flatten(1).norm(dim=1).clamp_min(1e-12)
+
+    def project(self, rep: Tensor, iters: int = 1) -> Tensor:
+        """Griffin-Lim steps that start from the predicted phase: keep the predicted magnitude, take the phase of
+        ``STFT(iSTFT(X))``. Each step cannot increase the inconsistency of that magnitude (GL is a descent method);
+        starting from the model's phase, not random phase, keeps its timing (attacks) instead of re-guessing it."""
+        spec = self.to_spectrum(rep)
+        mag = spec.abs()
+        for _ in range(int(iters)):
+            again = self.stft(self.istft(spec))
+            spec = torch.polar(mag, again.angle())
+        return self.from_spectrum(spec)

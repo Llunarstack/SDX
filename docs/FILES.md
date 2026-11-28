@@ -105,6 +105,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 
 | File | Description |
 |------|-------------|
+| [utils/audio/artifacts.py](../utils/audio/artifacts.py) | Reference-free artifact metrics for generated audio: clicks, pre-echo / transient smear, noise floor, DC, true peak, clipping. |
 | [utils/audio/sound_library.py](../utils/audio/sound_library.py) | Local sound library (numpy): WAV index with captions, provenance and acoustic embeddings; BM25 / cosine / mixed lookup, the `SoundSource` hook. |
 | [utils/audio/wav.py](../utils/audio/wav.py) | WAV read (resample, channel match) / write (16-bit PCM) via scipy. |
 | [utils/agentic/agent.py](../utils/agentic/agent.py) | Agentic image generation: plan -> tool -> verify -> reflect -> evolve (GenEvolve trajectories, VisionCreator UTPC planning, Act-Reflect-Think-Act)… |
