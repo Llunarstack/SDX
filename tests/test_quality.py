@@ -260,6 +260,31 @@ def test_noise_floor_prefers_signal_dependent_capture_noise() -> None:
     assert real is not None and flat is not None and real > flat > clean
 
 
+def test_artifact_metrics_score_each_synthetic_defect_worse_than_clean() -> None:
+    channels = [cv2.GaussianBlur(_pink(seed=s), (0, 0), 3.0) * 0.5 + m for s, m in ((5, 60), (6, 50), (7, 40))]
+    clean_f = np.stack(channels, -1)
+    clean = np.clip(clean_f, 0, 255).astype(np.uint8)
+    base = critics.artifact_metrics(clean)
+    assert set(base) == {"grid_z", "clipped_frac", "chroma_p99", "flat_noise"}
+
+    yy, xx = np.mgrid[:256, :256]
+    seams = np.clip(clean_f + 4.0 * ((yy % 16 == 0) | (xx % 16 == 0))[..., None], 0, 255).astype(np.uint8)
+    checker = np.clip(clean_f + 3.0 * (-1.0) ** ((yy // 2 + xx // 2) % 2)[..., None], 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(clean, cv2.COLOR_RGB2HSV).astype(np.float32)
+    hsv[..., 1] = np.clip(hsv[..., 1] * 4.0, 0, 255)
+    hsv[..., 2] = np.clip(hsv[..., 2] * 1.6, 0, 255)
+    blown = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+    noisy = np.clip(clean_f + np.random.default_rng(8).normal(0, 4.0, clean_f.shape), 0, 255).astype(np.uint8)
+
+    assert critics.artifact_metrics(seams)["grid_z"] > 10 * max(base["grid_z"], 1.0)
+    assert critics.artifact_metrics(checker)["grid_z"] > 10 * max(base["grid_z"], 1.0)
+    bad = critics.artifact_metrics(blown)
+    assert bad["clipped_frac"] > base["clipped_frac"] + 0.05 and bad["chroma_p99"] > base["chroma_p99"] + 20
+    assert critics.artifact_metrics(noisy)["flat_noise"] > base["flat_noise"] + 2.0
+    # The [0, 1] critic is the same statistic, ramped.
+    assert critics.score_decoder_grid(seams) < critics.score_decoder_grid(clean)
+
+
 def test_blur_reads_as_oversmoothed_and_steep() -> None:
     sharp, waxy = _rgb(_pink(seed=8)), _rgb(cv2.GaussianBlur(_pink(seed=8), (0, 0), 1.5))
     assert critics.score_oversmoothing(sharp) > critics.score_oversmoothing(waxy)

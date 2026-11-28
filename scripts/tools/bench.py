@@ -268,7 +268,7 @@ def _score_image(
 ) -> dict[str, float]:
     from PIL import Image
     from utils.quality import test_time_pick as ttp
-    from utils.quality.critics import ai_look_score, score_art, score_oversaturation
+    from utils.quality.critics import ai_look_score, artifact_metrics, score_art, score_oversaturation
 
     arr = np.array(Image.open(image_path).convert("RGB"), dtype=np.uint8)
     sat = score_oversaturation(arr)
@@ -279,6 +279,9 @@ def _score_image(
         "natural": ai_look_score(arr, case.prompt).natural,
         "art": score_art(arr, prompt=case.prompt).score,
     }
+    # Raw artifact numbers (lower is better), reported next to the composite but not folded into it, so adding
+    # them does not move existing leaderboards.
+    out.update({f"artifact_{k}": v for k, v in artifact_metrics(arr).items()})
     if case.expected_text.strip():
         out["ocr_match"] = float(ttp.score_ocr_match(arr, case.expected_text))
     if int(case.expected_count) > 0:
@@ -704,8 +707,15 @@ def _summarize_ablation(rows: list[dict[str, Any]], baseline: str) -> dict[str, 
             "mean_seconds": mean_s,
             "slowdown_vs_baseline": mean_s / base_secs if mean_s is not None and base_secs else None,
             "peak_vram_gb": max(vram) if vram else None,
+            "artifacts": {
+                k: _mean([float(r[k]) for r in runs.values() if r.get(k) is not None]) for k in _ARTIFACT_KEYS
+            },
         }
     return out
+
+
+# ``critics.artifact_metrics`` keys as ``_score_image`` reports them; lower is better for each.
+_ARTIFACT_KEYS = ("artifact_grid_z", "artifact_clipped_frac", "artifact_chroma_p99", "artifact_flat_noise")
 
 
 def _fmt(v: Any, spec: str = ".3f") -> str:
@@ -732,6 +742,11 @@ def _ablation_markdown(summary: dict[str, Any], baseline: str, env: dict[str, An
     lines.append("|---|" + "---:|" * len(cats))
     for name, s in summary.items():
         lines.append(f"| {name} | " + " | ".join(_fmt(s["delta_vs_baseline"].get(c), "+.3f") for c in cats) + " |")
+    lines += ["", "## Artifacts (mean, lower is better)", "", "| variant | " + " | ".join(_ARTIFACT_KEYS) + " |"]
+    lines.append("|---|" + "---:|" * len(_ARTIFACT_KEYS))
+    for name, s in summary.items():
+        arts = s.get("artifacts", {})
+        lines.append(f"| {name} | " + " | ".join(_fmt(arts.get(k), ".4g") for k in _ARTIFACT_KEYS) + " |")
     return "\n".join(lines) + "\n"
 
 
