@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from diffusion.schedules import time_shift
 from utils.safety.minor_guard import is_sexual, require_encodable, require_image_allowed
 
 from pipelines.video.scene import SegmentAssignment, VideoPlan
@@ -70,6 +71,22 @@ def load_video_dit(
     return model.to(device).eval()
 
 
+def video_timestep_grid(steps: int, *, shift: float = 1.0, num_timesteps: int = 1000) -> list[int]:
+    """Strictly decreasing integer timestep indices from pure noise (``num_timesteps - 1``) to clean (0).
+
+    The trainer snaps flow time ``s`` to this integer grid, so the sampler uses it too: the step size and the
+    timestep the model is told then agree exactly. ``shift > 1`` (SD3 time shift) spends more of the steps at high
+    noise, where video layout and motion are decided; use the trainer's ``--shift``.
+    """
+    denom = max(int(num_timesteps) - 1, 1)
+    s = time_shift(torch.linspace(1.0, 0.0, max(1, int(steps)) + 1, dtype=torch.float64), float(shift))
+    idx: list[int] = []
+    for i in (s * denom).round().long().tolist():
+        if not idx or i < idx[-1]:  # very fine grids round two steps onto one index; drop the zero-length step
+            idx.append(int(i))
+    return idx
+
+
 @torch.inference_mode()
 def sample_video_latents(
     model: torch.nn.Module,
@@ -84,13 +101,25 @@ def sample_video_latents(
     seed: int = 0,
     device: str | torch.device = "cpu",
     num_timesteps: int = 1000,
+    shift: float = 3.0,
+    guidance_scale: float = 1.0,
+    guidance_interval: tuple[float, float] = (0.0, 1.0),
+    heun: bool = False,
 ) -> torch.Tensor:
-    """
-    Euler flow-matching denoise of ``(1, C, T, H, W)`` latents.
+    """Flow-matching denoise of ``(1, C, T, H, W)`` latents (no VAE decode).
 
     Matches ``flow_matching_per_sample_losses``: ``x_s = (1 - s) x0 + s eps`` with ``s = t_idx / (num_timesteps - 1)``,
-    so sampling starts at pure noise (s=1), steps down to s=0 along ``v = eps - x0``, and feeds the model the same
-    integer timestep index it saw in training. No VAE decode here.
+    so sampling starts at pure noise (s=1), steps down to s=0 along ``v = eps - x0`` on :func:`video_timestep_grid`,
+    and feeds the model the integer timestep index it saw in training.
+
+    * ``guidance_scale > 1``: classifier-free guidance against a zero context, the trainer's unconditional input
+      (``--cond-dropout``); conditional and unconditional rows share one batched forward. It applies only while
+      ``s`` lies in ``guidance_interval`` (Kynkaanniemi et al. 2024: guiding the noisiest and cleanest steps adds
+      saturation and little adherence).
+    * ``heun``: second-order Heun correction on every step but the last (to s=0), about 2x the model calls per
+      step for a much smaller discretization error, so fewer steps reach the same quality.
+    * ``first_frame_latent``: I2V. The model sees it as a clean frame 0 (as in ``--i2v-prob`` training), and the
+      sample's frame 0 is re-locked to it after every step, so the output starts exactly on the given image.
     """
     device = torch.device(device)
     c = int(getattr(model, "in_channels", 4))
@@ -113,15 +142,33 @@ def sample_video_latents(
             else:
                 first_frame_latent = first_frame_latent[:, :c]
 
-    kwargs: dict[str, Any] = {"context": context, "first_frame_latent": first_frame_latent}
+    kwargs: dict[str, Any] = {"first_frame_latent": first_frame_latent}
     if hasattr(model, "id_bank") and identity is not None:
         kwargs["identity"] = identity.to(device)
-    # Snap the s grid to integer indices (as training does) so the step size and the timestep the model sees agree.
     denom = max(int(num_timesteps) - 1, 1)
-    idx = [round(s * denom) for s in torch.linspace(1.0, 0.0, steps + 1).tolist()]
-    for i0, i1 in zip(idx[:-1], idx[1:], strict=True):
-        v = model(x, torch.full((1,), i0, device=device, dtype=torch.long), **kwargs)
-        x = x + ((i1 - i0) / denom) * v
+    lo, hi = (float(v) for v in guidance_interval)
+    use_cfg = context is not None and float(guidance_scale) != 1.0
+
+    def velocity(x_s: torch.Tensor, t_idx: int) -> torch.Tensor:
+        if use_cfg and lo <= t_idx / denom <= hi:
+            t = torch.full((2,), t_idx, device=device, dtype=torch.long)
+            both = model(torch.cat([x_s, x_s]), t, context=torch.cat([context, torch.zeros_like(context)]), **kwargs)
+            cond, uncond = both.float().chunk(2)
+            return uncond + float(guidance_scale) * (cond - uncond)
+        return model(x_s, torch.full((1,), t_idx, device=device, dtype=torch.long), context=context, **kwargs).float()
+
+    if first_frame_latent is not None:
+        x[:, :, 0] = first_frame_latent
+    grid = video_timestep_grid(steps, shift=shift, num_timesteps=num_timesteps)
+    for i0, i1 in zip(grid[:-1], grid[1:], strict=True):
+        ds = (i1 - i0) / denom
+        v0 = velocity(x, i0)
+        x_next = x + ds * v0
+        if heun and i1 > 0:
+            x_next = x + ds * 0.5 * (v0 + velocity(x_next, i1))
+        x = x_next
+        if first_frame_latent is not None:
+            x[:, :, 0] = first_frame_latent
     return x
 
 
