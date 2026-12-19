@@ -20,7 +20,7 @@ noise reaches it from ``x_t`` directly instead of going through the network.
 Objective (spec 14.2, ``L_flow + lambda L_spectral``): :func:`audio_flow_loss` is the rectified-flow velocity MSE on the
 representation plus an opt-in multi-resolution STFT loss (:func:`mr_stft_loss`) on the waveform decoded from the
 predicted ``x0``, which guards transients and high-frequency detail that a plain MSE on compressed bins under-weights.
-:func:`euler_sample` integrates the velocity with CFG.
+:func:`flow_sample` integrates the velocity (Euler or Heun) with interval-limited CFG.
 """
 
 from __future__ import annotations
@@ -288,46 +288,64 @@ def audio_flow_loss(
 
 
 @torch.no_grad()
-def euler_sample(
+def flow_sample(
     model: nn.Module,
     shape: tuple[int, ...],
     *,
     context: Tensor | None = None,
     reference: Tensor | None = None,
     steps: int = 50,
+    solver: str = "euler",
     cfg_scale: float = 1.0,
+    cfg_interval: tuple[float, float] = (0.0, 1.0),
     shift: float = 1.0,
     num_timesteps: int = 1000,
     generator: torch.Generator | None = None,
     device: torch.device | str = "cpu",
 ) -> Tensor:
-    """Integrate ``dx/ds = v`` from noise (``s = 1``) to data (``s = 0``) with Euler steps on the SD3-shifted
-    grid. ``cfg_scale > 1`` mixes ``v_uncond + w (v_cond - v_uncond)``; the unconditional branch drops both the text
-    context (zeros) and the references (``reference_keep = 0``), the nulls the trainer's dropout teaches."""
+    """Integrate ``dx/ds = v`` from noise (``s = 1``) to data (``s = 0``) on the SD3-shifted grid; returns ``x0``.
+
+    * ``solver``: ``"euler"`` (1 model call per step) or ``"heun"`` (2 per step, second-order: about the same
+      quality in fewer steps; the last step stays Euler because ``s = 0`` is the data itself).
+    * ``shift``: use the value the model was trained with so the step grid matches the times it saw most.
+    * ``cfg_scale > 1`` mixes ``v_uncond + w (v_cond - v_uncond)``; the unconditional branch drops both the text
+      context (zeros) and the references (``reference_keep = 0``), the nulls the trainer's dropout teaches.
+    * ``cfg_interval = (lo, hi)``: guide only while ``lo <= s <= hi`` (Kynkaanniemi et al. 2024, "Applying
+      guidance in a limited interval"): guidance at high noise mostly collapses variety and at low noise adds
+      artifacts; outside the interval the conditional prediction is used alone, at half the cost.
+    """
     from diffusion.schedules import time_shift
 
+    if solver not in ("euler", "heun"):
+        raise ValueError(f"solver must be 'euler' or 'heun', got {solver!r}")
     x = torch.randn(shape, generator=generator, device="cpu").to(device)
     grid = torch.linspace(1.0, 0.0, int(steps) + 1)
     if float(shift) != 1.0:
         grid = time_shift(grid, float(shift))
     b = shape[0]
-    guided = (context is not None or reference is not None) and float(cfg_scale) != 1.0
-    cond: dict = {"context": context, "reference": reference}
-    if guided:
+    cond = {"context": context, "reference": reference}
+    guidable = (context is not None or reference is not None) and float(cfg_scale) != 1.0
+    if guidable:  # batch [conditional, unconditional]
         keep = torch.ones(b, reference.shape[1], device=device) if reference is not None else None
-        cond = {
+        both = {
             "context": torch.cat([context, torch.zeros_like(context)]) if context is not None else None,
             "reference": torch.cat([reference, reference]) if reference is not None else None,
             "reference_keep": torch.cat([keep, torch.zeros_like(keep)]) if keep is not None else None,
         }
+
+    def velocity(x: Tensor, s: float) -> Tensor:
+        t_idx = torch.full((b,), round(s * (num_timesteps - 1)), device=device, dtype=torch.long)
+        if guidable and cfg_interval[0] <= s <= cfg_interval[1]:
+            xx, tt = torch.cat([x, x]), torch.cat([t_idx, t_idx])
+            v_c, v_u = predict_velocity(model, xx, tt, num_timesteps, **both)[0].chunk(2)
+            return v_u + float(cfg_scale) * (v_c - v_u)
+        return predict_velocity(model, x, t_idx, num_timesteps, **cond)[0]
+
     for i in range(int(steps)):
         s, s_next = float(grid[i]), float(grid[i + 1])
-        t_idx = torch.full((b,), round(s * (num_timesteps - 1)), device=device, dtype=torch.long)
-        if guided:
-            xx, tt = torch.cat([x, x]), torch.cat([t_idx, t_idx])
-            v_c, v_u = predict_velocity(model, xx, tt, num_timesteps, **cond)[0].chunk(2)
-            v = v_u + float(cfg_scale) * (v_c - v_u)
-        else:
-            v = predict_velocity(model, x, t_idx, num_timesteps, **cond)[0]
-        x = x + (s_next - s) * v
+        v = velocity(x, s)
+        x_next = x + (s_next - s) * v
+        if solver == "heun" and s_next > 0:
+            x_next = x + (s_next - s) * 0.5 * (v + velocity(x_next, s_next))
+        x = x_next
     return x

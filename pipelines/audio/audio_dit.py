@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 import torch
-from models.audio_dit import AudioDiT_models, audio_flow_loss, euler_sample
+from models.audio_dit import AudioDiT_models, audio_flow_loss, flow_sample
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 from utils.audio.sound_library import Hit, SoundLibrary
@@ -347,7 +347,7 @@ def generate_audio(
             raise ValueError("this checkpoint was trained without references (train with --num-refs)")
         ref = encode_references(rep, reference.float()[None].to(device))
     shape = (1, rep.repr_channels, rep.freq_bins, frames)
-    x0 = euler_sample(
+    x0 = flow_sample(
         model, shape, context=ctx, reference=ref, steps=steps, cfg_scale=cfg_scale, shift=shift,
         generator=torch.Generator().manual_seed(seed), device=device,
     )  # fmt: skip

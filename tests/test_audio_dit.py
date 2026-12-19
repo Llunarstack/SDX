@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 import torch
-from models.audio_dit import AudioDiT_S, AudioDiT_tiny, audio_flow_loss, euler_sample, mr_stft_loss
+from models.audio_dit import AudioDiT_S, AudioDiT_tiny, audio_flow_loss, flow_sample, mr_stft_loss
 from pipelines.audio.audio_dit import generate_audio, load_audio_dit, sample_main, train_main
 from scipy.io import wavfile
 from utils.modeling.audio_stft import STFTRepr, read_wav, write_wav
@@ -105,10 +105,37 @@ def test_audio_flow_loss_terms_finite_with_gradients():
         audio_flow_loss(m, x0, spectral_weight=1.0)
 
 
-def test_euler_sample_cfg_shape():
+def test_flow_sample_cfg_shape():
     m = AudioDiT_tiny(in_channels=2, freq_bins=33, context_dim=8).eval()
-    out = euler_sample(m, (1, 2, 33, 9), context=torch.randn(1, 2, 8), steps=3, cfg_scale=4.0, shift=3.0)
+    out = flow_sample(m, (1, 2, 33, 9), context=torch.randn(1, 2, 8), steps=3, cfg_scale=4.0, shift=3.0)
     assert out.shape == (1, 2, 33, 9) and torch.isfinite(out).all()
+
+
+def test_flow_sample_heun_and_cfg_interval():
+    torch.manual_seed(0)
+    m = AudioDiT_tiny(in_channels=2, freq_bins=33, context_dim=8).eval()
+    for p in m.parameters():  # the zero-initialized head predicts x0 = 0 for any input; perturb so solvers differ
+        p.data.add_(0.02 * torch.randn_like(p))
+    calls: list[int] = []
+    m.register_forward_hook(lambda mod, args, out: calls.append(args[0].shape[0]))
+    ctx = torch.randn(1, 2, 8)
+
+    def run(**kw):
+        calls.clear()
+        out = flow_sample(m, (1, 2, 33, 9), context=ctx, steps=4, generator=torch.Generator().manual_seed(1), **kw)
+        return out, list(calls)
+
+    euler, euler_calls = run()
+    heun, heun_calls = run(solver="heun")
+    assert len(euler_calls) == 4 and len(heun_calls) == 7  # a corrector call on every step but the last (s = 0)
+    assert not torch.allclose(euler, heun)
+    # Outside its interval guidance is skipped: no unconditional batch is run and the result is the unguided one.
+    off, off_calls = run(cfg_scale=4.0, cfg_interval=(0.0, 0.0))
+    assert torch.equal(off, euler) and off_calls == [1, 1, 1, 1]
+    on, on_calls = run(cfg_scale=4.0)
+    assert on_calls == [2, 2, 2, 2] and not torch.allclose(on, euler)
+    with pytest.raises(ValueError, match="solver"):
+        flow_sample(m, (1, 2, 33, 9), solver="rk4")
 
 
 def test_cli_train_resume_sample_writes_wav(tmp_path):
