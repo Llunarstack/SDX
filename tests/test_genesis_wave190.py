@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from utils.audio.dc_offset import remove_dc
+from utils.audio.remove_dc import remove_dc
 
 
 def test_remove_dc():

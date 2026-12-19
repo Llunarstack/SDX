@@ -8,7 +8,7 @@ from utils.audio.vibrato import vibrato
 
 
 def test_vibrato():
-    x = sine_tone(hz=440, sr=8000, seconds=0.2, amp=0.5)
-    y = vibrato(x, sr=8000, rate_hz=5.0, depth_ms=2.0)
+    x = sine_tone(1600, freq=440, sr=8000, amp=0.5)
+    y = vibrato(x, rate=5.0, depth=0.002, sr=8000)
     assert y.shape == x.shape
     assert not np.allclose(x, y)

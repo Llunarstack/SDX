@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from utils.world.env_flags import flag, int_env
+from utils.world.env_flags import env_bool, env_int
 
 
 def test_env_flags(monkeypatch):
     monkeypatch.delenv("SDX_GENESIS_X", raising=False)
-    assert flag("SDX_GENESIS_X") is False
+    assert env_bool("SDX_GENESIS_X") is False
     monkeypatch.setenv("SDX_GENESIS_X", "true")
-    assert flag("SDX_GENESIS_X") is True
+    assert env_bool("SDX_GENESIS_X") is True
     monkeypatch.setenv("SDX_GENESIS_N", "12")
-    assert int_env("SDX_GENESIS_N", 0) == 12
-    assert int_env("SDX_GENESIS_MISSING", 7) == 7
+    assert env_int("SDX_GENESIS_N", 0) == 12
+    assert env_int("SDX_GENESIS_MISSING", 7) == 7

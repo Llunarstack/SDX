@@ -10,7 +10,7 @@ from utils.world.budget_guard import estimate_cost
 def test_ca_budget():
     img = Image.new("RGB", (48, 48), (100, 100, 100))
     img.paste((255, 0, 0), (10, 10, 30, 30))
-    out = chromatic_aberration(img, amount=0.02)
+    out = chromatic_aberration(img, offset=1)
     assert out.size == img.size
     e = estimate_cost(width=1024, height=1024, steps=50, batch=4)
     assert e.warn or e.relative_cost > 1

@@ -12,5 +12,5 @@ def test_film_apply_and_split():
     dna = FilmDNA(grain=0.4, contrast=1.2, temperature=0.3, vignette=0.25)
     out = apply_film_dna(img, dna, strength=0.7)
     assert out.size == img.size
-    toned = split_tone(img, strength=0.5)
+    toned = split_tone(img, amount=0.5)
     assert toned.size == img.size

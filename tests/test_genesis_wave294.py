@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from utils.world.smoothstep import smootherstep, smoothstep
+from utils.world.smootherstep import smootherstep
+from utils.world.smoothstep import smoothstep
 
 
 def test_smoothstep():

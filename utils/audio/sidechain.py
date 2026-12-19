@@ -1,10 +1,20 @@
-"""Sidechain duck: reduce carrier when key envelope is high."""
+"""Sidechain duck with attack and release in seconds: a wrapper over sidechain_duck.
+
+sidechain_duck's envelope follower takes per-sample smoothing coefficients, so time
+constants are converted with ``1 - exp(-1 / (seconds * sr))``.
+"""
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
-from utils.audio.envelope_follower import envelope_follower
+from utils.audio.sidechain_duck import sidechain_duck
+
+
+def _coef(seconds: float, sr: int) -> float:
+    return 1.0 - math.exp(-1.0 / max(float(seconds) * float(sr), 1e-9))
 
 
 def sidechain(
@@ -16,10 +26,4 @@ def sidechain(
     attack: float = 0.01,
     release: float = 0.1,
 ) -> np.ndarray:
-    c = np.asarray(carrier, dtype=np.float32).reshape(-1)
-    k = np.asarray(key, dtype=np.float32).reshape(-1)
-    n = min(len(c), len(k))
-    env = envelope_follower(k[:n], attack=attack, release=release, sr=sr)
-    peak = float(env.max()) + 1e-8
-    gain = 1.0 - float(amount) * (env / peak)
-    return (c[:n] * gain).astype(np.float32)
+    return sidechain_duck(carrier, key, amount=amount, attack=_coef(attack, sr), release=_coef(release, sr))

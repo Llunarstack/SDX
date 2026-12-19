@@ -102,6 +102,12 @@ Composite rule (v0): bottom-to-top alpha over in `z_index` ascending order; invi
 
 Statuses: `open` → `verified` | `failed` → `committed` | `rolled_back`.
 
+## Audio arrays
+
+Mono is `(n,)`. Stereo is channel-first `(2, n)`, row 0 left and row 1 right, as in torch and torchaudio.
+Helpers in `utils/audio` take and return this layout. `pipelines.video.controls._write_wav` takes `(n, 2)`
+frames, so transpose only when writing a file, as `genesis scene-edit` does with `scene.mix().T`.
+
 ## SdxProjectV0 (`.sdx` directory or zip)
 
 A project is a folder (or zip of the same layout):

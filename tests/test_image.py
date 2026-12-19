@@ -193,7 +193,8 @@ def test_wd_screen_drops_youth_rows(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(tmw, "WDTagger", _FakeTagger)
     assert tmw.tag_manifest(manifest, tmp_path, out) == 0
     kept = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
-    assert [r["image_path"] for r in kept] == ["adult.png", "gone.png"]
+    # gone.png has no image file; the screen cannot check it, so it is dropped (fail closed).
+    assert [r["image_path"] for r in kept] == ["adult.png"]
     assert kept[0]["wd_tags"] == ["solo"]
 
     monkeypatch.setattr(_FakeTagger, "tag_names", ["1girl", "solo"])

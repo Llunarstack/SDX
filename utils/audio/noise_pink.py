@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from utils.audio.noise_white import white_noise
+from utils.audio.noise_white import noise_white
 
 
 def pink_noise(*, n: int, amp: float = 0.5, seed: int = 0, octaves: int = 6) -> np.ndarray:
@@ -13,7 +13,7 @@ def pink_noise(*, n: int, amp: float = 0.5, seed: int = 0, octaves: int = 6) -> 
     acc = np.zeros(n, dtype=np.float64)
     for o in range(max(1, octaves)):
         hold = 2**o
-        w = white_noise(n=n, amp=1.0, seed=seed + o)
+        w = noise_white(n=n, amp=1.0, seed=seed + o)
         # sample-and-hold coarsening
         for i in range(0, n, hold):
             acc[i : i + hold] += w[i]

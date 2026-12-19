@@ -81,6 +81,52 @@ A wave that adds one helper and one test raises the test-only share without addi
 Wire a module into a product path or an integration challenge (such as `pipelines/scene_edit.py`)
 before listing it as implemented.
 
+## Name collisions (2026-12-18)
+
+Full suite on the snapshot (`146ae93`) plus the `apply_vignette` alias: 2,689 passed, 20 failed,
+14 collection errors (`pytest -m "not cuda"`, 136 s). Every Genesis failure has one cause: a later wave
+wrote `utils/<area>/<name>.py` over an earlier wave's module of the same name, with a different API.
+The files were untracked, so git has no copy of the earlier versions.
+
+| What changed | Tests | Examples |
+|--------------|-------|----------|
+| Function gone (13 names in 10 modules) | 14 collection errors | `edge_detect.sobel_edges`, `noise_white.white_noise`, `clamp.clamp_int`, `border.add_matte`, `env_flags.flag` |
+| Keyword no longer accepted (11 functions) | 15 | `sine_tone(hz=)` x5, `envelope_follower(sr=)` x2, `vibrato(rate_hz=)`, `limiter_simple(threshold=)`, `auto_levels(low_pct=)` |
+| Channel order flipped | 3 | `mono_to_stereo`, `stereo_width`, `ensure_stereo` |
+
+`test_internal_imports` failed on the same lost names, and `genesis edges` could not run. `focus_peaking`,
+`sharpen_edges`, `noise_pink` and `noise_brown` did not import; `sidechain`, `contrast_stretch`, `chorus` and
+`flanger` raised when called. No other non-test code imports these eight.
+
+Stereo layout was a contradiction, not a rename: about 30 Genesis stereo helpers put channels first, `(2, n)`,
+and five put them last, `(n, 2)`. Two functions named `pan_mono` (`utils/audio/stereo.py` and
+`utils/audio/pan_mono.py`) returned opposite layouts.
+
+**Fixed 2026-12-18 (uncommitted): 2,723 passed, 0 failed.**
+
+- Old tests and callers use the current function (`edge_detect`, `noise_white`, `env_bool`, ...) or the module
+  the lost name moved to (`clamp_int`, `remove_dc`, `letterbox`, `smootherstep`). Where nothing replaces a
+  lost function (`ordered_dither`, `Clock`, `measure_prompt`), the test checks the module's current API.
+- Calls use the new argument names. `sidechain` keeps seconds and converts them to the per-sample
+  coefficients `envelope_follower` now takes; `chorus` and `flanger` convert ms to the seconds `vibrato`
+  takes; `contrast_stretch` wraps `auto_contrast`, since `auto_levels` no longer takes percentiles.
+- The five channels-last helpers use `(2, n)` ([CONTRACTS.md](CONTRACTS.md#audio-arrays)). Four constant-power
+  pan functions remain (`stereo.pan_mono`, `pan_mono.pan_mono`, `pan_stereo`, `mono_to_stereo_pan`), a
+  consolidation candidate.
+- `edge_detect` was described as Sobel; Pillow's FIND_EDGES is a 3x3 Laplacian. The docstrings and CLI help say so.
+
+A generator must check that `utils/<area>/<name>.py` is free before writing it.
+`tests/test_internal_imports.py` catches a lost name; a changed signature fails only in a test that calls it.
+The `chorus` and `flanger` breaks were hidden behind the `sine_tone` failure in their own tests. A one-off AST
+check that every keyword passed to an imported repo function is accepted reports all of the above at
+`146ae93` and nothing after the fix; as a test beside `test_internal_imports` it would cover untested callers.
+
+Older, separate failure, fixed: `test_image.py::test_wd_screen_drops_youth_rows` had failed since `92c48a0`
+(2026-12-06). `tag_manifest` drops a row whose image is missing (fail closed); the test now expects that.
+
+Still failing CI at `146ae93`: `ruff format --check` (43 files from the snapshot) and `ruff check` (9 autofixable).
+`d06e8ca` passed both.
+
 ## Baseline for measurement
 
 - Image quality / prompt adherence: `python -m scripts.tools bench ablate` + `examples/bench_pack_v1.json`

@@ -1,11 +1,14 @@
-"""Percentile contrast stretch (alias companion to auto_levels)."""
+"""Percentile contrast stretch: clip ``cutoff`` of each channel's tails, then stretch.
+
+Alias companion to auto_contrast; auto_levels stretches min..max with no percentile cutoff.
+"""
 
 from __future__ import annotations
 
 from PIL import Image
 
-from utils.generation.auto_levels import auto_levels
+from utils.generation.auto_contrast import auto_contrast
 
 
-def contrast_stretch(image: Image.Image, *, low: float = 2.0, high: float = 98.0) -> Image.Image:
-    return auto_levels(image, low_pct=low, high_pct=high)
+def contrast_stretch(image: Image.Image, *, cutoff: float = 0.02) -> Image.Image:
+    return auto_contrast(image, cutoff=cutoff)

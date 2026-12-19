@@ -17,7 +17,7 @@ def flanger(
     feedback: float = 0.3,
 ) -> np.ndarray:
     a = np.asarray(x, dtype=np.float32).reshape(-1)
-    wet = vibrato(a, sr=sr, rate_hz=rate_hz, depth_ms=depth_ms)
+    wet = vibrato(a, rate=rate_hz, depth=depth_ms / 1000.0, sr=sr)
     # simple feedback blend
     wet = (wet + feedback * np.roll(wet, max(1, int(0.001 * sr)))).astype(np.float32)
     mix = float(min(1.0, max(0.0, mix)))

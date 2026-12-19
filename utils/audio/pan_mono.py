@@ -1,4 +1,4 @@
-"""Pan mono into stereo: -1 left, +1 right (constant power)."""
+"""Pan mono into ``(2, n)`` stereo: -1 left, +1 right (constant power)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,4 @@ def pan_mono(x: np.ndarray, pan: float = 0.0) -> np.ndarray:
     angle = (p + 1.0) * 0.25 * math.pi
     left = math.cos(angle)
     right = math.sin(angle)
-    out = np.empty((a.size, 2), dtype=np.float32)
-    out[:, 0] = a * left
-    out[:, 1] = a * right
-    return out
+    return np.stack([a * left, a * right], axis=0).astype(np.float32)

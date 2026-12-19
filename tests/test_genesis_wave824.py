@@ -25,6 +25,6 @@ def test_wave824():
     flat = Image.new("RGB", (2, 2), (10, 10, 10))
     assert abs(luma_skew(flat)) < 1e-9
     stereo = pan_mono(np.array([1.0], dtype=np.float32), pan=0.0)
-    assert stereo.shape == (1, 2)
-    assert abs(float(stereo[0, 0]) - float(stereo[0, 1])) < 1e-5
+    assert stereo.shape == (2, 1)
+    assert abs(float(stereo[0, 0]) - float(stereo[1, 0])) < 1e-5
     assert quantize_levels([0.0, 0.5, 1.0], 3) == [0.0, 0.5, 1.0]

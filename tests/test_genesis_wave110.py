@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from utils.world.clamp import clamp, clamp_int
+from utils.world.clamp import clamp
+from utils.world.clamp_int import clamp_int
 
 
 def test_clamp():

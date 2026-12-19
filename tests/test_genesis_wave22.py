@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 from utils.generation.aspect_pack import export_aspects
-from utils.generation.edge_detect import sobel_edges
+from utils.generation.edge_detect import edge_detect
 from utils.prompt.negative_bank import NegativeBank, save_bank
 
 
@@ -21,5 +21,5 @@ def test_aspect_negative_edges(tmp_path: Path):
     assert "extra fingers" in text and "watermark" in text
     save_bank(bank, tmp_path / "neg.json")
 
-    edges = sobel_edges(img)
-    assert edges.size == img.size and edges.mode == "L"
+    edges = edge_detect(img)
+    assert edges.size == img.size and edges.mode == "RGB"

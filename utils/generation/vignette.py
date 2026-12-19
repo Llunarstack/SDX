@@ -25,3 +25,7 @@ def vignette(
     factor = 1.0 - float(strength) * falloff
     out = arr * factor[..., None]
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+
+
+# Earlier name, still imported by look_stack, film_dna and wave 27; same signature and behaviour.
+apply_vignette = vignette

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from utils.audio.noise_white import white_noise
+from utils.audio.noise_white import noise_white
 
 
 def brown_noise(*, n: int, amp: float = 0.5, seed: int = 0, leak: float = 0.02) -> np.ndarray:
     if n < 0:
         raise ValueError("n must be >= 0")
-    w = white_noise(n=n, amp=1.0, seed=seed)
+    w = noise_white(n=n, amp=1.0, seed=seed)
     out = np.zeros(n, dtype=np.float64)
     acc = 0.0
     for i, sample in enumerate(w):

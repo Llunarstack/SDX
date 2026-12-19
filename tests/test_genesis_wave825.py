@@ -18,4 +18,4 @@ def test_wave825():
     assert isinstance(luma_kurtosis(flat), float)
     st = mono_to_stereo(np.array([0.25, -0.5], dtype=np.float32))
     assert st.shape == (2, 2)
-    assert abs(float(st[0, 0]) - float(st[0, 1])) < 1e-12
+    assert abs(float(st[0, 0]) - float(st[1, 0])) < 1e-12

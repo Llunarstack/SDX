@@ -1,4 +1,4 @@
-"""Sobel-like edge magnitude via Pillow FIND_EDGES."""
+"""Edge map via Pillow FIND_EDGES (a 3x3 Laplacian kernel)."""
 
 from __future__ import annotations
 

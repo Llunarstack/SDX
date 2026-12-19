@@ -489,14 +489,14 @@ def _negatives(argv: list[str]) -> int:
 
 def _edges(argv: list[str]) -> int:
     from PIL import Image
-    from utils.generation.edge_detect import sobel_edges
+    from utils.generation.edge_detect import edge_detect
 
-    p = argparse.ArgumentParser(description="Sobel edge map for control conditioning.")
+    p = argparse.ArgumentParser(description="Edge map (Pillow FIND_EDGES, a Laplacian) for control conditioning.")
     p.add_argument("--image", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--invert", action="store_true")
     args = p.parse_args(argv)
-    out = sobel_edges(Image.open(args.image), invert=args.invert)
+    out = edge_detect(Image.open(args.image), invert=args.invert)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     out.save(args.out)
     print(f"Wrote {args.out}")
