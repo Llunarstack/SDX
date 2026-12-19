@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from models.audio_dit import AudioDiT
+from models.audio_dit_scaffold import AudioDiT
 
 
 @torch.no_grad()

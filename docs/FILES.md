@@ -88,6 +88,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [models/conditioning.py](../models/conditioning.py) | Extra conditioning inputs for the DiTs. |
 | [models/dit.py](../models/dit.py) | Class-conditional Diffusion Transformer (Peebles & Xie, "Scalable Diffusion Models with Transformers") and the |
 | [models/dit_text.py](../models/dit_text.py) | DiT with text conditioning — the text-to-image denoiser (PixArt-style). |
+| [models/audio_dit.py](../models/audio_dit.py) | AudioDiT: text-conditioned flow-matching DiT over the complex STFT (frame tokens, RoPE, x-prediction), multi-resolution STFT loss, Euler + CFG sampler. |
 | [models/dit_variants.py](../models/dit_variants.py) | Alternative DiT trunks. |
 | [models/lora.py](../models/lora.py) | LoRA / DoRA / LyCORIS adapter loading for DiT-style Linear layers. |
 | [models/video_dit.py](../models/video_dit.py) | Video denoiser for ``pipelines/video``: a factorized spatiotemporal DiT (STDiT, as in CogVideoX / Open-Sora). |
@@ -105,6 +106,9 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 
 | File | Description |
 |------|-------------|
+| [utils/audio/artifacts.py](../utils/audio/artifacts.py) | Reference-free artifact metrics for generated audio: clicks, pre-echo / transient smear, noise floor, DC, true peak, clipping. |
+| [utils/audio/sound_library.py](../utils/audio/sound_library.py) | Local sound library (numpy): WAV index with captions, provenance and acoustic embeddings; BM25 / cosine / mixed lookup, the `SoundSource` hook. |
+| [utils/audio/wav.py](../utils/audio/wav.py) | WAV read (resample, channel match) / write (16-bit PCM) via scipy. |
 | [utils/agentic/agent.py](../utils/agentic/agent.py) | Agentic image generation: plan -> tool -> verify -> reflect -> evolve (GenEvolve trajectories, VisionCreator UTPC planning, Act-Reflect-Think-Act)… |
 | [utils/agentic/interview.py](../utils/agentic/interview.py) | Pre-generation interview (questions, reference requests, pose/place defaults, one-at-a-time flow) and post-generation critique into a targeted fix… |
 | [utils/agentic/quality_loop.py](../utils/agentic/quality_loop.py) | Quality loops around sample.py: multi-candidate ensembles and composite ranking, TF-IDF prompt enrichment, self-correction and quality gates, and t… |
@@ -127,6 +131,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [utils/ideas/kernels.py](../utils/ideas/kernels.py) | Image kernels for the ideas: Rust (`sdx_rs`) when built, NumPy fallback otherwise. |
 | [utils/generation/tiled.py](../utils/generation/tiled.py) | MultiDiffusion-style tiled denoising: a model proxy that predicts large latents as overlapping native-size tiles blended with cosine weights (hires-fix, outpaint). |
 | [utils/modeling/architecture.py](../utils/modeling/architecture.py) | DiT architecture helpers: variant profiling, block-AR conditioning for the ViT scorer, training-free block caches and the 2026 architecture theme map. |
+| [utils/modeling/audio_stft.py](../utils/modeling/audio_stft.py) | Exactly invertible, magnitude-compressed complex-STFT representation for AudioDiT. |
 | [utils/modeling/checkpoints.py](../utils/modeling/checkpoints.py) | DiT checkpoint loading, checkpoint diffs / LoRA extraction, and the LoRA bank registry. |
 | [utils/modeling/encoders.py](../utils/modeling/encoders.py) | Text-encoder bundles (T5 / triple / penta), their readiness checks and caption routing, and the training/sampling autoencoder. |
 | [utils/modeling/hf_loaders.py](../utils/modeling/hf_loaders.py) | Lazy Hugging Face model loaders (captioners, OCR, depth, detectors, reward scorers), the reward panel and ControlNet control-map helpers. |
@@ -185,6 +190,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [pipelines/book_comic/prompt_lexicon.py](../pipelines/book_comic/prompt_lexicon.py) | Prompt snippets, negative add-ons, and aspect hints for book/comic/manga workflows. |
 | [pipelines/book_comic/render.py](../pipelines/book_comic/render.py) | Book page rendering: sample.py flag assembly, page prompts, dual-model preflight, on-disk project |
 | [pipelines/book_comic/scripts/generate_book.py](../pipelines/book_comic/scripts/generate_book.py) | Book / comic / manga workflow generator. |
+| [pipelines/audio/audio_dit.py](../pipelines/audio/audio_dit.py) | AudioDiT trainer (`trainers audio`: WAV dir + `.ctx.pt` contexts, EMA, resume, bf16) and sampler (`audio_generate`). |
 | [pipelines/book_comic/scripts/prepare_and_train_book.py](../pipelines/book_comic/scripts/prepare_and_train_book.py) | End-to-end book dataset prep + training launcher. |
 | [pipelines/book_comic/scripts/train_book_model.py](../pipelines/book_comic/scripts/train_book_model.py) | Book/comic/manga training launcher around root ``train.py``. |
 | [pipelines/book_comic/story.py](../pipelines/book_comic/story.py) | Book prompt planning: text continuity, challenging content packs, style fusion/authenticity, |
@@ -217,6 +223,7 @@ End-to-end flow: **manifest/images → train.py (T5/triple + VAE/RAE + DiT + dif
 | [scripts/tools/audio_codec_bench.py](../scripts/tools/audio_codec_bench.py) | `audio_codec_bench` CLI: round-trip reference audio (or the synthetic suite) through codecs and write a per-category Markdown report. |
 | [scripts/tools/bench.py](../scripts/tools/bench.py) | Checkpoint benchmarks and sample.py sweeps: suite, history, prompts, seeds, gallery. |
 | [scripts/tools/book.py](../scripts/tools/book.py) | Book/comic run helpers: manifest check, prompt audit, scene split, visual-memory patch. |
+| [scripts/tools/sound_lookup.py](../scripts/tools/sound_lookup.py) | `sound_lookup` CLI: search a local WAV library by text and/or example; prints scores, license and attribution. |
 | [scripts/tools/captions.py](../scripts/tools/captions.py) | Caption tools for JSONL training manifests: normalize, hygiene, lint, and coverage reports. |
 | [scripts/tools/ckpt.py](../scripts/tools/ckpt.py) | Checkpoint / model inspection and export commands. |
 | [scripts/tools/danbooru.py](../scripts/tools/danbooru.py) | Danbooru tag vocabulary: fetch -> split general tags into buckets -> merge one categorized TSV. |

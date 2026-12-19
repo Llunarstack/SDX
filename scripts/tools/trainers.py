@@ -10,6 +10,7 @@
     python -m scripts.tools trainers reference-adapter --data-dir data/smoke --out reference_adapter.pt --steps 200
     python -m scripts.tools trainers style-lora-oneshot --images style.png --out-dir data/style_tok --trigger styletok
     python -m scripts.tools trainers video --latents-dir latents/ --out results/video_dit/best.pt
+    python -m scripts.tools trainers audio --data-dir data/audio --out results/audio_dit/last.pt --steps 20000
     python -m scripts.tools trainers precompute-latents --manifest-jsonl data/train.jsonl --out-dir latent_cache
     python -m scripts.tools trainers expandable-train <train.py args>   # train.py with expandable CUDA segments
 
@@ -1574,6 +1575,16 @@ def _expandable_train_main(argv: list[str]) -> int:
     return subprocess.call([sys.executable, "train.py", *argv], cwd=_REPO, env=env)
 
 
+# --- audio ---------------------------------------------------------------------------------------------------------
+
+
+def _audio_main(argv: list[str]) -> int:
+    """AudioDiT over the complex STFT; see ``pipelines.audio.audio_dit`` (sample with ``audio_generate``)."""
+    from pipelines.audio.audio_dit import train_main
+
+    return train_main(argv)
+
+
 COMMANDS = {
     "dpo": _dpo_main,
     "flow-grpo": _flow_grpo_main,
@@ -1586,6 +1597,7 @@ COMMANDS = {
     "precompute-latents": _precompute_latents_main,
     "precompute-text-cache": _precompute_text_cache_main,
     "expandable-train": _expandable_train_main,
+    "audio": _audio_main,
 }
 
 

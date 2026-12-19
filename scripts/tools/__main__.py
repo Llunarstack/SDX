@@ -113,6 +113,7 @@ _ALIASES = {
     "cascade_generate": "generate cascade",
     "profile_image_cli": "generate profile-image",
     "video_generate": "pipelines/video/scripts/generate_video.py",
+    "audio_generate": "pipelines/audio/audio_dit.py sample",
     "preview_prompt_stack": "prompts preview",
     "preview_generation_prompt": "prompts preview",
     "prompt_compose": "prompts compose",

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from models.audio_dit import AudioDiT, build_tiny_audio_dit
+from models.audio_dit_scaffold import AudioDiT, build_tiny_audio_dit
 
 
 def save_audio_dit(path: str | Path, model: AudioDiT, *, meta: dict[str, Any] | None = None) -> Path:

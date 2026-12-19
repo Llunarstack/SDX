@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from models.audio_dit import AudioDiT, build_tiny_audio_dit
+from models.audio_dit_scaffold import AudioDiT, build_tiny_audio_dit
 
 from training.audio_cfg import cfg_velocity
 from training.audio_schedule import cosine_t, linear_t

@@ -6,7 +6,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import torch
-from models.audio_dit import build_tiny_audio_dit
+from models.audio_dit_scaffold import build_tiny_audio_dit
 from PIL import Image, ImageDraw
 from pipelines.video.temporal_memory import TemporalObjectMemory
 from utils.generation.backtrack import BacktrackController, localized_rewind
