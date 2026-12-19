@@ -101,17 +101,18 @@ No claim of superiority vs commercial generators; measure with `bench ablate`.
 
 ## SDX Version Comparison
 
-### v1 → v14 at a glance
+### v1 → v15 at a glance
 
-| | **v1** (foundation) | **v14** (current) |
+| | **v1** (foundation) | **v15** (current) |
 |---|---------------------|-------------------|
-| **What it was** | Train + sample DiT on your data | Image + video + RSI + verified natural finish + 100 benchmarkable techniques |
-| **Entry points** | `train.py`, `sample.py` | + video CLI, VIDEOMAX, feedback / rsi_loop, readiness, bench ablate, local UI |
-| **Training modes** | Diffusion, flow, DPO | + GRPO, agentic loops, user-feedback DPO, **readiness-gated, bit-exact resume** |
-| **Video** | None | Scene-graph TI2V + VIDEOMAX |
+| **What it was** | Train + sample DiT on your data | Image, video, and audio DiT paths, Genesis world contracts, and optional native backends |
+| **Entry points** | `train.py`, `sample.py` | + video and audio trainers, genesis tools, readiness, bench ablate, local UI |
+| **Training modes** | Diffusion, flow, DPO | + GRPO, preference feedback, readiness gate, resumable checkpoints |
+| **Video** | None | Scene-graph studio plus VideoDiT and PermanentVideoDiT |
+| **Audio** | None | AudioDiT flow model over the complex STFT |
 | **Self-improve** | None | RSI feedback bus → flywheel → DPO |
-| **Native code** | None | Rust / C++ / CUDA / Go / Zig, Rust image kernels built in CI |
-| **Tests** | Handful | **1750+** |
+| **Native code** | None | Rust, C, C++, CUDA, Go, Zig, HLSL, Slang, Julia, Fortran, C#, and optional Triton |
+| **Tests** | Handful | **2,878** CPU tests |
 
 #### Capability timeline
 
@@ -126,8 +127,8 @@ No claim of superiority vs commercial generators; measure with `bench ablate`.
 | **v11** | `v11.0.0` | Regional layout, frontier |
 | **v12** | `v12.0.0` | AI film studio video pipeline |
 | **v13** | `v13.0.0` | VIDEOMAX, RSI, Invention waves, 1700+ tests |
-| **v15** | `v15.0.0` | **Genesis spine, native backends, optional libraries, honest capability status** |
 | **v14** | `v14.0.0` | Natural-look pass, 100 techniques, Rust kernels, readiness gate, 1750+ tests |
+| **v15** | `v15.0.0` | **Genesis spine, VideoDiT, AudioDiT, native backends, honest capability status** |
 
 ### Release notes index
 
