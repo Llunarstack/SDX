@@ -55,6 +55,7 @@ from .dit import (
     unpatchify,
     xavier_init_linears,
 )
+from .triton_ops import GELU, LayerNorm, RMSNorm, SiLU
 
 
 @functools.lru_cache(maxsize=8)
@@ -95,7 +96,7 @@ class SizeEmbedder(nn.Module):
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=True),
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
@@ -122,7 +123,7 @@ class ZeroInitPatchChannelGate(nn.Module):
     def __init__(self, dim: int, reduction: int = 8):
         super().__init__()
         mid = max(dim // max(1, reduction), 32)
-        self.norm = nn.LayerNorm(dim, elementwise_affine=True, eps=1e-6)
+        self.norm = LayerNorm(dim, elementwise_affine=True, eps=1e-6)
         self.fc1 = nn.Linear(dim, mid)
         self.fc2 = nn.Linear(mid, dim)
         nn.init.zeros_(self.fc2.weight)
@@ -163,8 +164,8 @@ class CrossAttention(nn.Module):
         if moe_num_experts and int(moe_num_experts) > 0:
             self.moe_out_proj = MoEProjection(hidden_size, num_experts=int(moe_num_experts), top_k=int(moe_top_k))
         self.dropout = nn.Dropout(dropout)
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
+        self.q_norm = RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
 
     def forward(
         self,
@@ -266,8 +267,8 @@ class DiTBlockText(nn.Module):
 
         def make_norm() -> nn.Module:
             if norm == "rms":
-                return nn.RMSNorm(hidden_size, eps=1e-6)
-            return nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+                return RMSNorm(hidden_size, eps=1e-6)
+            return LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
 
         self.norm1 = make_norm()
         if use_ssm:
@@ -315,16 +316,16 @@ class DiTBlockText(nn.Module):
                     num_experts=n_experts,
                     top_k=top_k,
                     dropout=0.0,
-                    act_layer=nn.GELU,
+                    act_layer=GELU,
                 )
         elif ffn == "swiglu":
             self.mlp = SwiGLUMlp(hidden_size, mlp_ratio=mlp_ratio * 2 / 3)
         elif ffn == "swiglu_wide":
             self.mlp = SwiGLUMlp(hidden_size, mlp_ratio=mlp_ratio)
         else:
-            self.mlp = Mlp(hidden_size, hidden_features=int(hidden_size * mlp_ratio), act_layer=nn.GELU, drop=0)
+            self.mlp = Mlp(hidden_size, hidden_features=int(hidden_size * mlp_ratio), act_layer=GELU, drop=0)
         self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(hidden_size, 6 * hidden_size, bias=True),
         )
 
@@ -553,14 +554,14 @@ class DiT_Text(nn.Module):
         if self.repa_out_dim > 0:
             if self.repa_projector_hidden_dim > 0:
                 self.repa_head = nn.Sequential(
-                    nn.LayerNorm(hidden_size),
+                    LayerNorm(hidden_size),
                     nn.Linear(hidden_size, self.repa_projector_hidden_dim),
-                    nn.GELU(),
+                    GELU(),
                     nn.Linear(self.repa_projector_hidden_dim, self.repa_out_dim),
                 )
             else:
                 self.repa_head = nn.Sequential(
-                    nn.LayerNorm(hidden_size),
+                    LayerNorm(hidden_size),
                     nn.Linear(hidden_size, self.repa_out_dim),
                 )
         self._repa_projected = None
@@ -572,7 +573,7 @@ class DiT_Text(nn.Module):
         self.creativity_proj = None
         if creativity_embed_dim > 0:
             mid = max(16, creativity_embed_dim // 2)
-            self.creativity_proj = nn.Sequential(nn.Linear(1, mid), nn.SiLU(), nn.Linear(mid, hidden_size))
+            self.creativity_proj = nn.Sequential(nn.Linear(1, mid), SiLU(), nn.Linear(mid, hidden_size))
         self.size_embedder = None
         self.size_proj = None
         if self.size_embed_dim > 0:
@@ -1022,7 +1023,7 @@ class JointMMDiTAttention(nn.Module):
         self.num_heads = int(num_heads)
         self.head_dim = dim // int(num_heads)
         self.scale = self.head_dim**-0.5
-        self.norm = nn.RMSNorm(dim)
+        self.norm = RMSNorm(dim)
         self.qkv = nn.Linear(dim, 3 * dim)
         self.out_proj = nn.Linear(dim, dim)
         self.zero_init()

@@ -232,6 +232,17 @@ class TestRAELatentBridge:
         out = bridge.rae_to_dit(z)
         assert out.shape == (2, 4, 8, 8)
 
+    def test_four_channel_rae_still_maps_onto_sixteen_channel_dit(self):
+        from models.conditioning import RAELatentBridge, rae_latent_needs_bridge
+        from utils.generation.sample_core import _maybe_rae_to_dit
+
+        bridge = RAELatentBridge(rae_channels=4, dit_channels=16)
+        z = torch.randn(1, 4, 8, 8)
+        assert rae_latent_needs_bridge(4, bridge)
+        assert not rae_latent_needs_bridge(16, bridge)
+        mapped = _maybe_rae_to_dit(z, "rae", bridge)
+        assert mapped.shape == (1, 16, 8, 8)
+
     def test_dit_to_rae_shape(self):
         from models.conditioning import RAELatentBridge
 
@@ -1410,6 +1421,49 @@ def test_resolve_entries_by_role():
 
 def test_config_only_ignore_blocks_weights():
     assert any("safetensors" in p for p in CONFIG_ONLY_IGNORE)
+
+
+def test_resolve_model_path_skips_config_only_scaffold(tmp_path: Path, monkeypatch):
+    from utils.modeling import model_paths
+
+    scaffold = tmp_path / "T5-XXL"
+    scaffold.mkdir()
+    (scaffold / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(model_paths, "model_dir", lambda: tmp_path)
+    assert model_paths.resolve_model_path("T5-XXL", "google/t5-v1_1-xxl") == "google/t5-v1_1-xxl"
+    (scaffold / "model.safetensors").write_bytes(b"x")
+    assert Path(model_paths.resolve_model_path("T5-XXL", "google/t5-v1_1-xxl")) == scaffold
+
+
+def test_checkpoint_rejects_unknown_model_name(tmp_path: Path):
+    from config.train_config import TrainConfig
+    from utils.modeling.checkpoints import load_dit_text_checkpoint
+    from utils.runtime import to_plain_dict
+
+    path = tmp_path / "unknown.pt"
+    torch.save({"model": {}, "config": to_plain_dict(TrainConfig(model_name="Not-A-DiT"))}, path)
+    with pytest.raises(ValueError, match="not a registered DiT-Text"):
+        load_dit_text_checkpoint(str(path), "cpu")
+
+
+def test_checkpoint_rae_bridge_keeps_dit_channel_count(tmp_path: Path):
+    from config.train_config import TrainConfig, get_dit_build_kwargs
+    from models import DiT_models_text
+    from models.conditioning import RAELatentBridge
+    from utils.modeling.checkpoints import load_dit_text_checkpoint
+    from utils.runtime import to_plain_dict
+
+    cfg = TrainConfig(model_name="DiT-S/2-Text", image_size=32, latent_channels=16)
+    model = DiT_models_text[cfg.model_name](**get_dit_build_kwargs(cfg, class_dropout_prob=0.0))
+    bridge = RAELatentBridge(rae_channels=4, dit_channels=16)
+    path = tmp_path / "rae.pt"
+    torch.save(
+        {"model": model.state_dict(), "config": to_plain_dict(cfg), "rae_latent_bridge": bridge.state_dict()},
+        path,
+    )
+    _model, _cfg, loaded, name, _fusion = load_dit_text_checkpoint(str(path), "cpu")
+    assert name == "DiT-S/2-Text"
+    assert loaded is not None and loaded.dit_channels == 16 and loaded.rae_channels == 4
 
 
 def test_has_local_weights(tmp_path: Path):

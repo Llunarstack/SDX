@@ -34,6 +34,7 @@ from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 from utils.audio.sound_library import Hit, SoundLibrary
 from utils.modeling.audio_stft import STFTRepr, read_wav, write_wav
+from utils.modeling.checkpoints import atomic_torch_save
 
 _TRAIN_PROG = "python -m scripts.tools trainers audio"
 _SAMPLE_PROG = "python -m scripts.tools audio_generate"
@@ -186,6 +187,13 @@ def train_main(argv: list[str] | None = None) -> int:
     p.add_argument("--library", type=str, default="", help="Sound library for references (default: --data-dir)")
     p.add_argument("--spectral-weight", type=float, default=0.0, help="Multi-resolution STFT loss weight (0 = off)")
     p.add_argument("--shift", type=float, default=1.0, help="SD3 time shift for training-time sampling of s")
+    p.add_argument(
+        "--frame-noise",
+        type=float,
+        default=0.0,
+        help="Per-clip probability of a continuation / infill row (frames outside a random hole are given clean); "
+        "needed for sample --keep-wav. 0.5 is a reasonable mix",
+    )
     p.add_argument("--steps", type=int, default=1000, help="Total optimizer steps (resume continues to this)")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -197,11 +205,13 @@ def train_main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", type=str, default="cuda")
     args = p.parse_args(argv)
+    if not 0.0 <= args.frame_noise <= 1.0:
+        p.error("--frame-noise must be in [0, 1]")
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     device = _pick_device(args.device)
-    resume = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    resume = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
     if resume is not None:  # the transform and architecture come from the checkpoint, not the flags
         rep = STFTRepr(**resume["repr"])
         args.model, args.context_dim = resume["model_name"], int(resume["context_dim"] or 0)
@@ -254,7 +264,7 @@ def train_main(argv: list[str] | None = None) -> int:
         state = {"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "step": step}
         meta = {"model_name": args.model, "context_dim": ctx_dim, "repr": rep.to_dict(), "args": vars(args)}
         meta.update(num_refs=num_refs, ref_tokens=int(args.ref_tokens), ref_seconds=float(args.ref_seconds))
-        torch.save({**state, **meta}, path)
+        atomic_torch_save({**state, **meta}, path)
 
     out = Path(args.out)
     use_bf16 = device.type == "cuda"
@@ -279,7 +289,7 @@ def train_main(argv: list[str] | None = None) -> int:
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 loss, logs = audio_flow_loss(
                     model, x0, context=context, reference=reference, reference_keep=reference_keep, repr=rep,
-                    spectral_weight=args.spectral_weight, shift=args.shift,
+                    spectral_weight=args.spectral_weight, shift=args.shift, frame_noise=args.frame_noise,
                 )  # fmt: skip
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -303,18 +313,41 @@ def train_main(argv: list[str] | None = None) -> int:
 
 def load_audio_dit(ckpt: str | Path, device: str | torch.device = "cpu", *, use_ema: bool = True):
     """``(model, STFTRepr, meta)`` from a :func:`train_main` checkpoint, in eval mode; ``meta`` has
-    ``context_dim``, ``num_refs``, ``ref_tokens``, ``ref_seconds``."""
-    state = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+    ``context_dim``, ``num_refs``, ``ref_tokens``, ``ref_seconds``, and the training ``args`` dict."""
+    state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
     rep = STFTRepr(**state["repr"])
+    saved_args = state.get("args")
     meta = {
         "context_dim": state["context_dim"],
         "num_refs": int(state.get("num_refs", 0)),
         "ref_tokens": int(state.get("ref_tokens", 8)),
         "ref_seconds": float(state.get("ref_seconds", 2.0)),
+        "args": saved_args if isinstance(saved_args, dict) else {},
     }
     model = build_model(state["model_name"], rep, meta["context_dim"], meta["num_refs"], meta["ref_tokens"])
     model.load_state_dict(state["ema" if use_ema else "model"])
     return model.to(device).eval(), rep, meta
+
+
+def keep_frames(
+    rep: STFTRepr, keep: Tensor, num_samples: int, regen: tuple[float, float] | None = None
+) -> tuple[Tensor, Tensor]:
+    """``(known, known_mask)`` for :func:`flow_sample` from audio ``keep`` ``(C, Nk)`` placed at the start of a
+    ``num_samples`` output, minus the ``regen`` range in seconds. A frame is given only if its whole STFT window
+    holds kept samples, so nothing of the audio being replaced leaks into the frames around the hole."""
+    n = int(num_samples)
+    kept = torch.zeros(n, dtype=torch.bool)
+    m = min(n, keep.shape[-1])
+    kept[:m] = True
+    if regen is not None:
+        a, b = (max(0, min(n, round(float(v) * rep.sample_rate))) for v in regen)
+        kept[a:b] = False
+    wav = torch.zeros(rep.channels, n)
+    wav[:, :m] = keep[:, :m].float()
+    centers = torch.arange(rep.num_frames(n)) * rep.hop
+    lo, hi = (centers - rep.n_fft // 2).clamp(0, n), (centers + rep.n_fft // 2).clamp(0, n)
+    free = torch.cat([torch.zeros(1), torch.cumsum((~kept).float(), 0)])  # free samples in [lo, hi) by prefix sums
+    return rep.encode(wav[None]), free[hi] == free[lo]
 
 
 def generate_audio(
@@ -324,6 +357,8 @@ def generate_audio(
     *,
     context: Tensor | None = None,
     reference: Tensor | None = None,
+    keep: Tensor | None = None,
+    regen: tuple[float, float] | None = None,
     steps: int = 50,
     cfg_scale: float = 3.0,
     shift: float = 1.0,
@@ -334,7 +369,9 @@ def generate_audio(
     """``(C, N)`` waveform of ``round(seconds * sr)`` samples; scaled down (never up) so ``|x| <= peak``.
 
     ``context`` ``(Dc,)`` or ``(L, Dc)``; a conditional model without one gets the zero (null) context.
-    ``reference`` ``(R, C, Nr)`` waveforms for a model trained with references."""
+    ``reference`` ``(R, C, Nr)`` waveforms for a model trained with references. ``keep`` ``(C, Nk)``: audio the
+    output starts with, continued to ``seconds`` or, with ``regen=(start, end)`` seconds, infilled
+    (:func:`keep_frames`; needs a model trained with ``--frame-noise``)."""
     n = int(round(seconds * rep.sample_rate))
     frames = rep.num_frames(n)
     ctx_dim = getattr(model, "context_dim", None)
@@ -347,9 +384,15 @@ def generate_audio(
             raise ValueError("this checkpoint was trained without references (train with --num-refs)")
         ref = encode_references(rep, reference.float()[None].to(device))
     shape = (1, rep.repr_channels, rep.freq_bins, frames)
+    known = known_mask = None
+    if keep is not None:
+        known, known_mask = keep_frames(rep, keep, n, regen)
+        if bool(known_mask.all()):
+            raise ValueError("the kept audio covers the whole output: lengthen seconds or pass regen")
+        known = known.to(device)
     x0 = flow_sample(
         model, shape, context=ctx, reference=ref, steps=steps, cfg_scale=cfg_scale, shift=shift,
-        generator=torch.Generator().manual_seed(seed), device=device,
+        generator=torch.Generator().manual_seed(seed), device=device, known=known, known_mask=known_mask,
     )  # fmt: skip
     wav = rep.decode(x0, n)[0]
     top = float(wav.abs().max())
@@ -373,11 +416,27 @@ def sample_main(argv: list[str] | None = None) -> int:
     p.add_argument("--shift", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--peak", type=float, default=0.95, help="Peak ceiling after decoding (only scales down)")
+    p.add_argument(
+        "--keep-wav",
+        type=str,
+        default="",
+        help="Audio the output starts with: continued to --seconds, or with --regen partly regenerated "
+        "(needs a checkpoint trained with --frame-noise)",
+    )
+    p.add_argument("--regen", type=str, default="", help="START:END seconds of --keep-wav to regenerate (infill)")
     p.add_argument("--no-ema", action="store_true", help="Use live weights instead of the EMA")
     p.add_argument("--device", type=str, default="cuda")
     args = p.parse_args(argv)
     if args.lookup and not args.library:
         p.error("--lookup needs --library")
+    regen = None
+    if args.regen:
+        try:
+            regen = tuple(float(v) for v in args.regen.split(":"))
+        except ValueError:
+            regen = ()
+        if not args.keep_wav or len(regen) != 2 or not 0.0 <= regen[0] < regen[1]:
+            p.error("--regen takes START:END seconds (0 <= START < END) and needs --keep-wav")
 
     device = _pick_device(args.device)
     model, rep, meta = load_audio_dit(args.ckpt, device, use_ema=not args.no_ema)
@@ -404,9 +463,14 @@ def sample_main(argv: list[str] | None = None) -> int:
             reference = torch.stack(clips)
         else:
             print("No references found; generating without them.")
+    keep = None
+    if args.keep_wav:
+        keep = torch.from_numpy(read_wav(args.keep_wav, rep.sample_rate, rep.channels))
+        if not float((meta.get("args") or {}).get("frame_noise", 0.0) or 0.0):
+            print("Warning: this checkpoint was trained without --frame-noise; it was never taught to use kept audio.")
     wav = generate_audio(
         model, rep, args.seconds, context=context, reference=reference, steps=args.steps, cfg_scale=args.cfg,
-        shift=args.shift, seed=args.seed, peak=args.peak, device=device,
+        shift=args.shift, seed=args.seed, peak=args.peak, device=device, keep=keep, regen=regen,
     )  # fmt: skip
     out = write_wav(args.out, wav, rep.sample_rate)
     print(f"Wrote {out} ({wav.shape[-1] / rep.sample_rate:.2f} s, {rep.channels} ch, {rep.sample_rate} Hz)")

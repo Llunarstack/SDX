@@ -74,6 +74,8 @@ move the collision, contact and impact sound while preserving identity, material
 geometry and fixed backdrop. Publish a verified branch separately. The original
 is the rollback point. Procedural data supplies measured motion and sound for a
 small synchrony experiment.
+Built as `pipelines/counterfactual_event.py` (`genesis counterfactual-event`): height, restitution, material
+or release edits, each verified against its causal cone, with the factual clip as the rollback point.
 
 * `pipelines.impact.Drop(height_m: float, release: Fraction, material: str,
   fps: Fraction, sample_rate: int)` is a bounded generator configuration with

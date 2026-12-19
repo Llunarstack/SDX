@@ -93,7 +93,8 @@ def main():
     )
     print("Model and diffusion loaded.")
     if args.verify and refine:
-        b, c = 1, 4
+        b = 1
+        c = int(getattr(model, "in_channels", getattr(cfg, "latent_channels", 4)) or 4)
         h = w = getattr(cfg, "image_size", 256) // 8
         dummy = torch.randn(b, c, h, w, device=device)
         td = int(getattr(cfg, "text_dim", 0) or 0)

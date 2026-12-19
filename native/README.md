@@ -7,7 +7,10 @@ Broader map of native libraries: [docs/MODEL_STACK.md](../docs/MODEL_STACK.md#na
 ```
 native/
   rust/                         one crate: cdylib sdx_rs + CLIs sdx-jsonl-tools, sdx-noise-schedule
-  cpp/                          C ABI: sdx_cpu (C++) and sdx_cuda (CUDA, optional); header include/sdx.h
+  cpp/                          C ABI: sdx_cpu (C++23), sdx_c, sdx_hlsl, and sdx_cuda (CUDA, optional); header include/sdx.h
+  c/                            C99 mean-luma helper built as sdx_c
+  hlsl/                         alpha-over compute shader used by sdx_hlsl
+  csharp/sdx-env/               Windows environment probe
   go/sdx-manifest/              JSONL merge / explore-stats / explore-dedupe
   _experimental/zig/            sdx-linecrc (manifest fingerprint), sdx-pathstat (path -> size)
   _experimental/python/sdx_native/
@@ -27,7 +30,10 @@ pytest gets the same path from `pyproject.toml` (`pythonpath`).
 | `sdx-jsonl-tools` | `stats`, `validate`, `prompt-lint`, `image-paths`, `dup-image-paths`, `file-fnv`, `file-md5`, `caption-len-buckets`; data QA tools, op preflight, book pipeline, image dedup MD5 |
 | `sdx-noise-schedule` | linear / cosine VP-DDPM schedule CSV (noise-schedule export tool) |
 | `sdx_cpu` | latent / patch-token geometry (`dit_variant_compare`), inference timestep finalization, squared-cosine betas, image metrics + component count (test-time pick), mask -> patch weights (part-aware training) |
+| `sdx_c` | C mean luma helper; Python image metrics still use `sdx_cpu` when that library is built |
+| `sdx_hlsl` | D3D11 alpha-over used by typography compositing when the result matches Pillow within 1 level |
 | `sdx_cuda` | latent Gaussian blur (sampler), luma stats (test-time pick), style-embedding cosine pick |
+| `sdx-env` (C#) | JSON OS / architecture probe included in `toolkit.env_health` |
 | `sdx-manifest` (Go) | JSONL merge (`utils.native.merge_jsonl_files`), style explore stats / dedupe |
 | `sdx-linecrc` (Zig) | manifest fingerprint (same output as `sdx-jsonl-tools file-fnv` and the Python fallback) |
 | `sdx-pathstat` (Zig) | `image-paths` output -> `path<TAB>size<TAB>ok|missing` |

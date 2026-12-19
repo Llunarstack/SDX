@@ -23,71 +23,75 @@ fn trimLine(buf: []const u8) []const u8 {
     return buf[start..end];
 }
 
-fn statAndPrint(writer: anytype, path: []const u8) !void {
+fn statAndPrint(io: std.Io, writer: *std.Io.Writer, path: []const u8) !void {
     if (path.len == 0) return;
-    const file = std.fs.cwd().openFile(path, .{}) catch {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
         try writer.print("{s}\t0\tmissing\n", .{path});
         return;
     };
-    defer file.close();
-    const st = try file.stat();
+    defer file.close(io);
+    const st = try file.stat(io);
     try writer.print("{s}\t{d}\tok\n", .{ path, st.size });
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+fn processBytes(io: std.Io, writer: *std.Io.Writer, bytes: []const u8) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= bytes.len) : (i += 1) {
+        if (i == bytes.len or bytes[i] == '\n') {
+            const line = trimLine(bytes[start..i]);
+            if (line.len != 0) {
+                statAndPrint(io, writer, line) catch |e| {
+                    try writer.print("{s}\t0\terror:{s}\n", .{ line, @errorName(e) });
+                };
+            }
+            start = i + 1;
+        }
+    }
+}
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+fn readAll(io: std.Io, file: std.Io.File, allocator: std.mem.Allocator) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    var offset: u64 = 0;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = try file.readPositionalAll(io, &buf, offset);
+        if (n == 0) break;
+        try list.appendSlice(allocator, buf[0..n]);
+        offset += n;
+        if (n < buf.len) break;
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer args.deinit();
+    _ = args.next();
 
     var file_path: ?[]const u8 = null;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--file") and i + 1 < args.len) {
-            file_path = args[i + 1];
-            i += 1;
-        } else if (std.mem.eql(u8, args[i], "-h") or std.mem.eql(u8, args[i], "--help")) {
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--file")) {
+            file_path = args.next() orelse return error.MissingFile;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             usage();
             return;
         }
     }
 
-    const out = std.io.getStdOut().writer();
+    var out_buf: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &out_buf);
 
-    if (file_path) |p| {
-        var f = try std.fs.cwd().openFile(p, .{});
-        defer f.close();
-        var buf: [4096 * 4]u8 = undefined;
-        var br = std.io.bufferedReader(f.reader());
-        var r = br.reader();
-        while (true) {
-            const slice = r.readUntilDelimiterOrEof(&buf, '\n') catch |e| {
-                std.debug.print("read error: {}\n", .{e});
-                return;
-            } orelse break;
-            const line = trimLine(slice);
-            if (line.len == 0) continue;
-            statAndPrint(out, line) catch |e| {
-                try out.print("{s}\t0\terror:{}\n", .{ line, @errorName(e) });
-            };
-        }
-    } else {
-        const stdin = std.io.getStdIn();
-        var br = std.io.bufferedReader(stdin.reader());
-        var r = br.reader();
-        var line_buf: [16 * 1024]u8 = undefined;
-        while (true) {
-            const slice = r.readUntilDelimiterOrEof(&line_buf, '\n') catch |e| {
-                std.debug.print("read error: {}\n", .{e});
-                return;
-            } orelse break;
-            const line = trimLine(slice);
-            if (line.len == 0) continue;
-            statAndPrint(out, line) catch |e| {
-                try out.print("{s}\t0\terror:{}\n", .{ line, @errorName(e) });
-            };
-        }
-    }
+    const bytes = if (file_path) |p| blk: {
+        const file = try std.Io.Dir.cwd().openFile(io, p, .{});
+        defer file.close(io);
+        break :blk try readAll(io, file, allocator);
+    } else try readAll(io, std.Io.File.stdin(), allocator);
+    defer allocator.free(bytes);
+
+    try processBytes(io, &writer.interface, bytes);
+    try writer.interface.flush();
 }

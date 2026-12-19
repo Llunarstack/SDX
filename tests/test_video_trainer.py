@@ -139,6 +139,30 @@ def test_short_run_checkpoint_loads_and_resumes(tmp_path: Path, capsys):
         _video_main([*common, "--steps", "6", "--resume", str(ckpt), "--temporal-rope"])
 
 
+def test_frame_noise_gives_a_clean_prefix_timestep_zero(tmp_path: Path, monkeypatch):
+    from models.video_dit import VideoDiT
+
+    _write_clips(tmp_path / "v", 3, 6)
+    seen: list[torch.Tensor] = []
+    embed = VideoDiT._embed
+
+    def spy(self, x, t, *a, **k):
+        seen.append(t.detach().clone())
+        return embed(self, x, t, *a, **k)
+
+    monkeypatch.setattr(VideoDiT, "_embed", spy)
+    args = ["--latents-dir", str(tmp_path / "v"), "--model", "VideoDiT-XS/2", "--context-dim", str(CTX)]
+    args += ["--frames", "4", "--batch", "4", "--steps", "3", "--out", str(tmp_path / "o" / "v.pt")]
+    assert _video_main([*args, "--frame-noise", "1.0"]) == 0
+    assert len(seen) == 3
+    for t in seen:
+        k = (t == 0).sum(dim=1)
+        assert t.ndim == 2 and t.shape[1] == 4 and ((k >= 1) & (k <= 3)).all()  # something given and to denoise
+        assert torch.equal(t == 0, torch.arange(4) < k[:, None])  # and the given frames lead
+    with pytest.raises(SystemExit):
+        _video_main([*args, "--frame-noise", "1.5"])
+
+
 def test_smoke_path_without_latents(tmp_path: Path):
     out = tmp_path / "smoke.pt"
     assert (

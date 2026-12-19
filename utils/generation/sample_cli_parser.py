@@ -22,6 +22,14 @@ def build_sample_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--negative-prompt", type=str, default="", help="Negative prompt (what to avoid)")
     parser.add_argument(
+        "--wildcards-dir",
+        type=str,
+        default="",
+        help="Dynamic prompts: __name__ in --prompt / --prompt-file / --negative-prompt becomes a random line of "
+        "DIR/name.txt (__sub/name__ for subfolders; blank and # lines skipped), and {a|b|c} picks one option "
+        "(nestable; needs no DIR). Draws follow --seed, so a seed reproduces its prompt.",
+    )
+    parser.add_argument(
         "--out", type=str, default="output.png", help="Output image path (with --num N: stem_0.png, stem_1.png, ...)"
     )
     parser.add_argument(
@@ -58,6 +66,19 @@ def build_sample_parser() -> argparse.ArgumentParser:
         help="Extra face priority for --resize-mode saliency_crop (0 disables face boost).",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--variation-seed",
+        type=int,
+        default=None,
+        help="Variation seed (A1111 subseed): each image's starting noise is slerped toward this seed's noise "
+        "(seed+i for image i) by --variation-strength, keeping the composition while varying detail.",
+    )
+    parser.add_argument(
+        "--variation-strength",
+        type=float,
+        default=0.0,
+        help="0 (off) to 1 (the variation seed's noise alone); 0.1-0.3 varies detail, higher reaches the layout.",
+    )
     parser.add_argument("--device", type=str, default="cuda")
     # Optional (kept; only CFG/sampler/scheduler removed)
     parser.add_argument("--style", type=str, default="", help="Style prompt (e.g. oil painting, artist name)")
@@ -1154,6 +1175,34 @@ def build_sample_parser() -> argparse.ArgumentParser:
         help="Append a reproducibility JSONL entry to this path after save.",
     )
     parser.add_argument(
+        "--write-intent",
+        type=str,
+        default="",
+        help="Write a sdx.creative_intent.v1 JSON graph for this prompt and consume it as prompt text.",
+    )
+    parser.add_argument(
+        "--apply-intent",
+        action="store_true",
+        help="Apply the Creative Intent Graph (Muse devices and explicit slots) to the prompt. Does not ask questions.",
+    )
+    parser.add_argument(
+        "--intent-json",
+        type=str,
+        default="",
+        help="Load a sdx.creative_intent.v1 JSON file and apply it to the prompt.",
+    )
+    parser.add_argument(
+        "--ask-intent",
+        action="store_true",
+        help="Print optional questions for unresolved intent slots. Generation continues without answers.",
+    )
+    parser.add_argument(
+        "--style-dna",
+        type=str,
+        default="",
+        help="Apply prompt hints from a .sdxstyle file written by `genesis style-dna`.",
+    )
+    parser.add_argument(
         "--run-manifest",
         action="store_true",
         help="Write <out>.run.json with prompt/seed/size fingerprint after save.",
@@ -1258,6 +1307,20 @@ def build_sample_parser() -> argparse.ArgumentParser:
         type=str,
         default="auto",
         help="Block indices to skip for SLG (comma list or auto).",
+    )
+    parser.add_argument(
+        "--autoguide-ckpt",
+        type=str,
+        default="",
+        help="Autoguidance (Karras et al. 2024): a weaker checkpoint of the same model, such as an earlier save "
+        "of this run or a smaller model trained on the same latents and text encoder. Loaded without LoRAs.",
+    )
+    parser.add_argument(
+        "--autoguide-scale",
+        type=float,
+        default=0.0,
+        help="Autoguidance strength: adds s*(cond - weak_cond) every step, so the paper's w is 1+s. Composes with "
+        "CFG. 0=off, 0.5 to start; one extra forward of the weak model per step.",
     )
     parser.add_argument(
         "--pag-scale",

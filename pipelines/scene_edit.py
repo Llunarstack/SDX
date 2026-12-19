@@ -59,13 +59,23 @@ class Camera:
         return self.width / 2 + self.focal_px * x / z, self.height / 2 + self.focal_px * (self.height_m - y) / z
 
 
-def ball(oid: str, *, x: float, z: float, radius: float, rgb: tuple[int, int, int], sound: bool = False) -> WorldObject:
-    """A sphere resting on the floor (centre height == radius). ``x`` right, ``z`` away, in metres."""
+def ball(
+    oid: str,
+    *,
+    x: float,
+    z: float,
+    radius: float,
+    rgb: tuple[int, int, int],
+    sound: bool = False,
+    y: float | None = None,
+) -> WorldObject:
+    """A sphere, ``x`` right and ``z`` away in metres. Resting on the floor unless ``y`` (centre height) is given."""
+    pose = {"x": x, "z": z, "radius": radius} | ({} if y is None else {"y": y})
     return WorldObject(
         id=oid,
         semantic_class="prop",
         label=f"{oid} sphere",
-        meta={"pose": {"x": x, "z": z, "radius": radius}, "rgb": list(rgb), "sound": sound},
+        meta={"pose": pose, "rgb": list(rgb), "sound": sound},
     )
 
 
@@ -133,17 +143,32 @@ def _pose(obj: WorldObject) -> tuple[float, float, float]:
     return float(p["x"]), float(p["z"]), float(p["radius"])
 
 
-def _check_pose(cam: Camera, oid: str, x: float, z: float, r: float) -> None:
+def _centre(obj: WorldObject) -> tuple[float, float, float]:
+    """Sphere centre (x, y, z): ``pose["y"]`` when raised off the floor, else resting (y == radius)."""
+    x, z, r = _pose(obj)
+    return x, float(obj.meta["pose"].get("y", r)), z
+
+
+def _spread(r: float, y: float) -> float:
+    """Shadow growth with height: 1 when resting, wider and fainter as the sphere rises. Illustrative."""
+    return 1.0 + (y - r) / (4.0 * r)
+
+
+def _check_pose(cam: Camera, oid: str, x: float, z: float, r: float, y: float | None = None) -> None:
     """v0 keeps each sphere and its shadow fully in frame, so every check can see all of it."""
-    if not (r > 0 and z - r >= NEAR_M):
-        raise ValueError(f"{oid}: need radius > 0 and the sphere at least {NEAR_M} m in front of the camera")
-    u, v = cam.project(x, r, z)
+    y = r if y is None else y
+    if not (r > 0 and z - r >= NEAR_M and y >= r):
+        raise ValueError(
+            f"{oid}: need radius > 0, the sphere at least {NEAR_M} m in front of the camera and not below the floor"
+        )
+    u, v = cam.project(x, y, z)
     rho = cam.focal_px * r / z
     contact = cam.project(x, 0.0, z)[1]
+    s = _spread(r, y)
     b = cam.focal_px * cam.height_m * r / z**2
-    if u - 2 * rho < 0 or u + 2 * rho > cam.width or v - rho - 1 < 0 or contact + 2 * b > cam.height:
+    if u - 2 * s * rho < 0 or u + 2 * s * rho > cam.width or v - rho - 1 < 0 or contact + 2 * s * b > cam.height:
         raise ValueError(f"{oid}: sphere or shadow would leave the {cam.width}x{cam.height} frame")
-    if math.dist((x, r, z), (0.0, cam.height_m, 0.0)) / SPEED_OF_SOUND + BURST_S > cam.seconds:
+    if math.dist((x, y, z), (0.0, cam.height_m, 0.0)) / SPEED_OF_SOUND + BURST_S > cam.seconds:
         raise ValueError(f"{oid}: too far away for its sound to arrive within the clip")
 
 
@@ -157,7 +182,7 @@ def _rgba(rgb: np.ndarray, alpha: np.ndarray) -> Image.Image:
     return Image.fromarray(px, "RGBA")
 
 
-def _background(cam: Camera) -> Image.Image:
+def background_rgba(cam: Camera) -> Image.Image:
     """Wall above the horizon, floor below it, darkening towards the camera."""
     yy = np.arange(cam.height, dtype=np.float64)[:, None] + 0.5
     t = np.clip((yy - cam.height / 2) / (cam.height / 2), 0.0, 1.0)
@@ -170,9 +195,9 @@ def _background(cam: Camera) -> Image.Image:
     return _rgba(rgb, np.ones((cam.height, cam.width)))
 
 
-def _sprite(cam: Camera, obj: WorldObject) -> Image.Image:
-    x, z, r = _pose(obj)
-    u, v = cam.project(x, r, z)
+def sphere_rgba(cam: Camera, obj: WorldObject) -> Image.Image:
+    _, z, r = _pose(obj)
+    u, v = cam.project(*_centre(obj))
     rho = cam.focal_px * r / z  # weak perspective: one scale per object
     xx, yy = _grid(cam)
     dx, dy = (xx - u) / rho, (yy - v) / rho
@@ -184,21 +209,25 @@ def _sprite(cam: Camera, obj: WorldObject) -> Image.Image:
     return _rgba(np.asarray(obj.meta["rgb"], dtype=np.float64) * shade[..., None], alpha)
 
 
-def _shadow(cam: Camera, obj: WorldObject) -> Image.Image:
-    """Overhead light: a floor disc of the sphere's radius under its contact point, in perspective."""
+def shadow_rgba(cam: Camera, obj: WorldObject) -> Image.Image:
+    """Overhead light: a floor disc of the sphere's radius under it, in perspective.
+
+    A raised sphere's shadow spreads and fades, keeping its total darkening; resting, it is the contact disc.
+    """
     x, z, r = _pose(obj)
+    spread = _spread(r, _centre(obj)[1])
     u, v = cam.project(x, 0.0, z)
-    a = cam.focal_px * r / z
-    b = cam.focal_px * cam.height_m * r / z**2  # the floor foreshortens along depth
+    a = spread * cam.focal_px * r / z
+    b = spread * cam.focal_px * cam.height_m * r / z**2  # the floor foreshortens along depth
     xx, yy = _grid(cam)
-    alpha = 0.55 * np.exp(-2.0 * (((xx - u) / a) ** 2 + ((yy - v) / b) ** 2))
+    alpha = 0.55 / spread**2 * np.exp(-2.0 * (((xx - u) / a) ** 2 + ((yy - v) / b) ** 2))
     return _rgba(np.zeros(xx.shape + (3,)), alpha)
 
 
 def _render_layer(cam: Camera, world: WorldState, layer: Layer) -> Image.Image:
     if layer.kind == "background":
-        return _background(cam)
-    return (_sprite if layer.kind == "semantic" else _shadow)(cam, _obj(world, layer.object_id))
+        return background_rgba(cam)
+    return (sphere_rgba if layer.kind == "semantic" else shadow_rgba)(cam, _obj(world, layer.object_id))
 
 
 def _burst(obj: WorldObject, cam: Camera) -> np.ndarray:
@@ -208,8 +237,7 @@ def _burst(obj: WorldObject, cam: Camera) -> np.ndarray:
 
 
 def _distance(cam: Camera, obj: WorldObject) -> float:
-    x, z, r = _pose(obj)
-    return math.dist((x, r, z), (0.0, cam.height_m, 0.0))
+    return math.dist(_centre(obj), (0.0, cam.height_m, 0.0))
 
 
 def _stem(cam: Camera, obj: WorldObject) -> np.ndarray | None:
@@ -225,8 +253,8 @@ def _stem(cam: Camera, obj: WorldObject) -> np.ndarray | None:
 
 
 def _bbox(cam: Camera, obj: WorldObject) -> list[int]:
-    x, z, r = _pose(obj)
-    u, v = cam.project(x, r, z)
+    _, z, r = _pose(obj)
+    u, v = cam.project(*_centre(obj))
     reach = cam.focal_px * r / z + 0.5  # include the anti-aliased rim
     return [math.floor(u - reach), math.floor(v - reach), math.ceil(u + reach), math.ceil(v + reach)]
 
@@ -240,8 +268,8 @@ def _restack(scene: Scene) -> None:
     eye = np.array([0.0, scene.camera.height_m, 0.0])
 
     def power(o: WorldObject) -> float:
-        x, z, r = _pose(o)
-        return float(np.sum((np.array([x, r, z]) - eye) ** 2) - r * r)
+        r = _pose(o)[2]
+        return float(np.sum((np.array(_centre(o)) - eye) ** 2) - r * r)
 
     rank = {o.id: i for i, o in enumerate(sorted(scene.world.objects, key=lambda o: (-power(o), o.id)))}
     for layer in scene.stack.layers:
@@ -254,7 +282,7 @@ def build(world: WorldState, camera: Camera | None = None) -> Scene:
     cam = camera or Camera()
     layers = [Layer(id="background", name="Background", kind="background")]
     for o in world.objects:
-        _check_pose(cam, o.id, *_pose(o))
+        _check_pose(cam, o.id, *_pose(o), y=_centre(o)[1])
         o.bbox = _bbox(cam, o)
         layers.append(Layer(id=f"shadow:{o.id}", name=f"{o.label} shadow", kind="shadow", object_id=o.id, z_index=1))
         layers.append(Layer(id=f"sprite:{o.id}", name=o.label, object_id=o.id, deps=[f"shadow:{o.id}"]))
@@ -309,13 +337,9 @@ def _heard(stem: np.ndarray, burst: np.ndarray) -> tuple[int, float, float]:
 
 
 def _collisions(world: WorldState, oid: str) -> list[str]:
-    x, z, r = _pose(_obj(world, oid))
-    hits = []
-    for o in world.objects:
-        ox, oz, orad = _pose(o)
-        if o.id != oid and math.dist((x, r, z), (ox, orad, oz)) < r + orad:
-            hits.append(o.id)
-    return hits
+    obj = _obj(world, oid)
+    r = _pose(obj)[2]
+    return [o.id for o in world.objects if o.id != oid and math.dist(_centre(obj), _centre(o)) < r + _pose(o)[2]]
 
 
 def _mismatches(a: Scene, b: Scene) -> list[str]:
@@ -336,11 +360,11 @@ def _mismatches(a: Scene, b: Scene) -> list[str]:
 
 def _checks(scene: Scene, oid: str, before: Image.Image, old: dict[str, Image.Image]) -> dict[str, dict[str, Any]]:
     cam, obj = scene.camera, _obj(scene.world, oid)
-    x, z, r = _pose(obj)
+    x, z, _ = _pose(obj)
     sprite, shadow = scene.images[f"sprite:{oid}"], scene.images[f"shadow:{oid}"]
     u, v, area = _alpha_stats(sprite)
     shadow_v = _alpha_stats(shadow)[1]
-    pu, pv = cam.project(x, r, z)
+    pu, pv = cam.project(*_centre(obj))
     ys, xs = np.nonzero(_alpha(sprite))
     x0, y0, x1, y1 = obj.bbox or (0, 0, 0, 0)
     in_box = bool(x0 <= xs.min() and xs.max() < x1 and y0 <= ys.min() and ys.max() < y1)
@@ -387,7 +411,7 @@ def move(scene: Scene, oid: str, x: float, z: float) -> EditReport:
     obj = _obj(scene.world, oid)
     if "position" in obj.locks:
         raise TransactionError(f"{oid} is position-locked")
-    _check_pose(scene.camera, oid, x, z, _pose(obj)[2])
+    _check_pose(scene.camera, oid, x, z, _pose(obj)[2], y=obj.meta["pose"].get("y"))
     tx = GenerationTransaction(
         target=oid,
         operation="move",

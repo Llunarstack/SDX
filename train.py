@@ -6,7 +6,6 @@ Train the text-conditioned DiT (VP diffusion, rectified flow or masked MDM), on 
 """
 
 import os
-import pickle
 import shutil
 import sys
 import warnings
@@ -32,6 +31,7 @@ from config.train_config import TrainConfig, get_dit_build_kwargs
 from data import ResolutionBucketBatchSampler, collate_t2i
 from diffusion import create_diffusion
 from models import DiT_models_text
+from models.conditioning import rae_latent_needs_bridge
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, random_split
 from training.cli import apply_book_train_preset_to_args, build_train_arg_parser, build_train_config_from_args
@@ -75,7 +75,7 @@ from training.loop import (
     update_ema,
     write_run_manifest,
 )
-from utils.modeling.checkpoints import atomic_torch_save, set_rng_state
+from utils.modeling.checkpoints import atomic_torch_save, load_checkpoint_file, set_rng_state
 from utils.modeling.encoders import encode_kwargs_for_captions, encode_text, load_text_encoder_bundle
 from utils.runtime import to_plain_dict
 from utils.training.monitoring import (
@@ -101,7 +101,19 @@ from utils.training.perf import (
 )
 
 
+def reject_enhanced_dit_model(model_name: str) -> None:
+    """``train.py`` is the DiT-Text / T5 trainer. EnhancedDiT is class-conditional and uses another entry point."""
+    if str(model_name).startswith("EnhancedDiT"):
+        raise ValueError(
+            f"{model_name} is an EnhancedDiT model and cannot be trained with train.py "
+            "(DiT-Text / T5 path). Use: python -m scripts.tools enhanced train --config cfg.json\n"
+            "sample.py also rejects EnhancedDiT checkpoints; sample those with "
+            'python -m scripts.tools enhanced sample "<prompt>" --checkpoint <path> --output out.png'
+        )
+
+
 def main(cfg: TrainConfig):
+    reject_enhanced_dit_model(cfg.model_name)
     if not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA is not available. Training requires a CUDA-capable GPU. Run `nvidia-smi` to check driver status."
@@ -275,10 +287,7 @@ def main(cfg: TrainConfig):
     best_loss = float("inf")
 
     def _load_ckpt_file(path: Path):
-        try:
-            return torch.load(path, map_location="cpu", weights_only=True)
-        except pickle.UnpicklingError:  # checkpoints pickle the TrainConfig
-            return torch.load(path, map_location="cpu", weights_only=False)
+        return load_checkpoint_file(path)
 
     def _apply_train_checkpoint(ckpt: dict, *, load_optimizer: bool) -> None:
         new_edit = not load_optimizer  # --init-from may add edit conditioning; --resume must match exactly
@@ -305,7 +314,7 @@ def main(cfg: TrainConfig):
             "model": raw_model.state_dict(),
             "ema": ema.state_dict(),
             **trainer_state(opt, scaler, steps=step, steps_per_epoch=steps_per_epoch),
-            "config": cfg,
+            "config": to_plain_dict(cfg),
             "argv": list(sys.argv),
             "best_loss": best_loss,
             "best_val_loss": best_val_loss,
@@ -780,7 +789,7 @@ def main(cfg: TrainConfig):
                         batch_text_encode=bool(getattr(cfg, "batch_text_encode", True)),
                     )
                 latents_raw = latents
-                if rae_bridge is not None and latents_raw.shape[1] != 4:
+                if rae_bridge is not None and rae_latent_needs_bridge(int(latents_raw.shape[1]), rae_bridge):
                     latents = rae_bridge.rae_to_dit(latents_raw)
                     z_cycle = latents_raw.detach()
                 else:
@@ -1043,7 +1052,7 @@ def main(cfg: TrainConfig):
                 _save_last(steps, numbered=steps % cfg.ckpt_every == 0)
             if steps % cfg.ckpt_every == 0 and rank == 0:
                 if polyak_buf is not None:
-                    polyak_ckpt = {"model": polyak_buf, "ema": polyak_buf, "steps": steps, "config": cfg}
+                    polyak_ckpt = {"model": polyak_buf, "ema": polyak_buf, "steps": steps, "config": to_plain_dict(cfg)}
                     atomic_torch_save(polyak_ckpt, ckpt_dir / "polyak.pt")
                     logger.info(f"Polyak checkpoint saved: {ckpt_dir / 'polyak.pt'}")
 
@@ -1116,6 +1125,7 @@ if __name__ == "__main__":
         args = parser.parse_args()
         apply_book_train_preset_to_args(args)
         cfg = build_train_config_from_args(args)
+        reject_enhanced_dit_model(cfg.model_name)
         from training.readiness import enforce_readiness_gate
 
         enforce_readiness_gate(cfg, min_steps=args.readiness_min_steps, skip=args.skip_readiness_gate)

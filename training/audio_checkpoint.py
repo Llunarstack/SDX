@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 from models.audio_dit_scaffold import AudioDiT, build_tiny_audio_dit
+from utils.modeling.checkpoints import atomic_torch_save
 
 
 def save_audio_dit(path: str | Path, model: AudioDiT, *, meta: dict[str, Any] | None = None) -> Path:
@@ -27,12 +28,12 @@ def save_audio_dit(path: str | Path, model: AudioDiT, *, meta: dict[str, Any] | 
         },
         "meta": meta or {},
     }
-    torch.save(payload, path)
+    atomic_torch_save(payload, path)
     return path
 
 
 def load_audio_dit(path: str | Path, *, map_location: str | torch.device = "cpu") -> AudioDiT:
-    payload = torch.load(path, map_location=map_location, weights_only=False)
+    payload = torch.load(path, map_location=map_location, weights_only=True)
     if not isinstance(payload, dict) or "state_dict" not in payload:
         raise TypeError("expected AudioDiT checkpoint dict with state_dict")
     cfg = dict(payload.get("config") or {})

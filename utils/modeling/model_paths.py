@@ -25,18 +25,12 @@ def model_dir() -> Path:
 
 
 def resolve_model_path(folder_name: str, hf_fallback: str) -> str:
+    """Use ``pretrained/<folder_name>`` only when it contains weight files.
+
+    Config-only scaffolds (tokenizer or config JSON, no ``.safetensors`` / ``.bin`` / ``.pt``)
+    fall through to ``hf_fallback`` so a metadata download cannot shadow the hub id.
     """
-    If `model/<folder_name>` exists and is non-empty, use it.
-    Otherwise return `hf_fallback` (hub id).
-    """
-    local_model_path = model_dir() / folder_name
-    if local_model_path.is_dir():
-        try:
-            if any(local_model_path.iterdir()):
-                return str(local_model_path)
-        except OSError:
-            pass
-    return hf_fallback
+    return resolve_model_path_require_weights(folder_name, hf_fallback)
 
 
 def _folder_has_weights(local_model_path: Path, weight_globs: Sequence[str] | None = None) -> bool:

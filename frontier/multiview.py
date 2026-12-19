@@ -8,7 +8,9 @@ conditionings, ``bridge`` lifts 2D DiT features into the field, and ``views`` re
 
 from __future__ import annotations
 
+import json
 import math
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from dataclasses import field as dataclass_field
@@ -17,6 +19,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import breadth_first_order, connected_components
 from torch import Tensor
 
 # ---------------------------------------------------------------------------
@@ -593,16 +597,24 @@ def _orient(
 
 
 def _weld_vertices(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Merge coincident vertices so shared edges are shared, giving a manifold."""
+    """Merge coincident vertices so shared edges are shared, giving a manifold.
+
+    Vertices that round to the same 1e-6 grid point merge. Survivors keep their dtype and the order of
+    their first occurrence, so a mesh with nothing to merge comes back unchanged (repair_mesh relies on
+    that). Faces left with a repeated index are dropped.
+    """
     if len(verts) == 0:
         return verts, faces
     key = np.round(verts.astype(np.float64), 6)
     _, first_idx, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
-    welded = verts[first_idx]
-    remapped = inverse[faces]
+    order = np.argsort(first_idx)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(len(order))
+    welded = verts[first_idx[order]]
+    remapped = rank[inverse.reshape(-1)][faces]
     # Drop any degenerate faces that collapsed during welding.
     good = (remapped[:, 0] != remapped[:, 1]) & (remapped[:, 1] != remapped[:, 2]) & (remapped[:, 0] != remapped[:, 2])
-    return welded.astype(np.float32), remapped[good].astype(np.int64)
+    return welded, remapped[good].astype(np.int64)
 
 
 def write_obj(
@@ -627,8 +639,80 @@ def write_obj(
         fh.write("\n".join(lines) + "\n")
 
 
+def write_glb(path: str, vertices: np.ndarray, faces: np.ndarray, normals: np.ndarray | None = None) -> None:
+    """Write a glTF 2.0 binary (.glb): one triangle mesh with POSITION (with the min/max glTF requires),
+    NORMAL and uint32 indices, using only numpy, struct and json.
+
+    ``normals`` defaults to area-weighted vertex normals; given ones are normalized. glTF front faces are
+    counter-clockwise seen from outside, as extract_mesh and repair_mesh produce. A vertex no face
+    gives a direction (unreferenced, or its faces cancel) gets +Y, since glTF requires unit normals.
+
+    Raises:
+        ValueError: for an empty or malformed mesh (see validate_mesh), 2**32 - 1 or more vertices, or
+            normals that are not ``(V, 3)`` finite non-zero vectors.
+    """
+    v, f, _ = _mesh_arrays(vertices, faces)
+    if not 0 < len(v) < 2**32 - 1 or len(f) == 0:  # uint32 indices; 2**32 - 1 is reserved by glTF
+        raise ValueError(f"glTF needs 1 to 2**32 - 2 vertices and at least one face, got {len(v)} and {len(f)}")
+    if normals is None:
+        tri = v[f]
+        face_n = np.repeat(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), 3, axis=0)
+        n = np.stack([np.bincount(f.reshape(-1), weights=face_n[:, c], minlength=len(v)) for c in range(3)], 1)
+        length = np.linalg.norm(n, axis=1, keepdims=True)
+        n = np.where(length > 0, n / np.maximum(length, 1e-300), [0.0, 1.0, 0.0])
+    else:
+        n = np.asarray(normals, dtype=np.float64)
+        length = np.linalg.norm(n, axis=1, keepdims=True) if n.shape == v.shape else None
+        if length is None or not np.isfinite(n).all() or not (length > 0).all():
+            raise ValueError(f"normals must be finite non-zero vectors of shape {v.shape}, got {n.shape}")
+        n = n / length
+    pos, nrm, idx = v.astype("<f4"), n.astype("<f4"), f.astype("<u4")
+    blob = pos.tobytes() + nrm.tobytes() + idx.tobytes()  # every view starts on a 4-byte boundary
+    gltf = {
+        "asset": {"version": "2.0", "generator": "sdx frontier.multiview.write_glb"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "mode": 4}]}],
+        "buffers": [{"byteLength": len(blob)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": pos.nbytes, "target": 34962},
+            {"buffer": 0, "byteOffset": pos.nbytes, "byteLength": nrm.nbytes, "target": 34962},
+            {"buffer": 0, "byteOffset": pos.nbytes + nrm.nbytes, "byteLength": idx.nbytes, "target": 34963},
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": len(pos),
+                "type": "VEC3",
+                "min": pos.min(0).tolist(),
+                "max": pos.max(0).tolist(),
+            },
+            {"bufferView": 1, "componentType": 5126, "count": len(nrm), "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5125, "count": idx.size, "type": "SCALAR"},
+        ],
+    }
+    js = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    js += b" " * (-len(js) % 4)  # chunks are 4-byte aligned: JSON pads with spaces, BIN with zeros
+    blob += b"\0" * (-len(blob) % 4)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(js) + 8 + len(blob)))
+        fh.write(struct.pack("<I4s", len(js), b"JSON") + js)
+        fh.write(struct.pack("<I4s", len(blob), b"BIN\0") + blob)
+
+
 @dataclass(slots=True)
 class ValidationReport:
+    """What validate_mesh found. The fields up to ``warnings`` are the original report.
+
+    ``boundary_edges`` and ``nonmanifold_edges`` count over every face and decide ``watertight``. The
+    other defect counts use only faces with three distinct corners, and a component is a maximal set of
+    faces joined through manifold edges (edges with exactly two faces). ``self_intersections`` counts
+    crossing face pairs and is None when the check was skipped as too costly (see
+    ``_count_self_intersections``).
+    """
+
     watertight: bool
     euler_characteristic: int
     n_vertices: int
@@ -641,19 +725,278 @@ class ValidationReport:
     dimensions: tuple[float, float, float]
     stable: bool
     warnings: list[str] = field(default_factory=list)
+    boundary_edges: int = 0
+    nonmanifold_edges: int = 0
+    nonmanifold_vertices: int = 0
+    degenerate_faces: int = 0
+    duplicate_faces: int = 0
+    inconsistent_edges: int = 0
+    inverted_components: int = 0
+    n_components: int = 0
+    component_sizes: tuple[int, ...] = ()
+    self_intersections: int | None = 0
 
     @property
     def ok(self) -> bool:
+        """Watertight with no warnings. Every counted defect except ``n_components`` adds a warning, as
+        does a skipped self-intersection check, so ``ok`` means safe to export, rig and 3D print."""
         return self.watertight and not self.warnings
 
 
-def _edge_counts(faces: np.ndarray) -> dict[tuple[int, int], int]:
-    counts: dict[tuple[int, int], int] = {}
-    for a, b, c in faces:
-        for x, y in ((a, b), (b, c), (c, a)):
-            key = (int(min(x, y)), int(max(x, y)))
-            counts[key] = counts.get(key, 0) + 1
-    return counts
+def _mesh_arrays(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Check a triangle mesh; return float64 vertices, int64 faces and the vertex dtype's epsilon.
+
+    Raises ValueError unless vertices are finite ``(V, 3)`` and faces are ``(F, 3)`` integer indices into
+    them. The epsilon sets tolerances: a float32 mesh is only float32-exact.
+    """
+    v_in, f_in = np.asarray(vertices), np.asarray(faces)
+    if v_in.ndim != 2 or v_in.shape[1] != 3:
+        raise ValueError(f"vertices must have shape (V, 3), got {v_in.shape}")
+    if f_in.ndim != 2 or f_in.shape[1] != 3:
+        raise ValueError(f"faces must have shape (F, 3), got {f_in.shape}")
+    if f_in.size and not np.issubdtype(f_in.dtype, np.integer):
+        raise ValueError(f"faces must hold integer indices, got dtype {f_in.dtype}")
+    v, f = v_in.astype(np.float64), f_in.astype(np.int64)
+    if not np.isfinite(v).all():
+        raise ValueError("vertices contain NaN or inf")
+    if f.size and (f.min() < 0 or f.max() >= len(v)):
+        raise ValueError(f"face indices must lie in [0, {len(v)}), got [{f.min()}, {f.max()}]")
+    floating = np.issubdtype(v_in.dtype, np.floating)
+    return v, f, float(np.finfo(v_in.dtype if floating else np.float64).eps)
+
+
+def _dot(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Dot product over the last axis, broadcasting the rest."""
+    return (x * y).sum(-1)
+
+
+def _edge_table(f: np.ndarray, n_v: int) -> tuple[np.ndarray, np.ndarray]:
+    """Undirected edge id of every half-edge, and how many faces use each edge.
+
+    Half-edge ``3 * i + k`` runs from ``f[i, k]`` to ``f[i, (k + 1) % 3]``.
+    """
+    a, b = f.reshape(-1), f[:, [1, 2, 0]].reshape(-1)
+    _, edge_id, counts = np.unique(np.minimum(a, b) * n_v + np.maximum(a, b), return_inverse=True, return_counts=True)
+    return edge_id.reshape(-1), counts
+
+
+def _manifold_edges(f: np.ndarray, n_v: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The half-edge pair ``(M, 2)`` of every manifold edge, whether each pair runs the same way (a
+    winding clash), and which faces touch a boundary or non-manifold edge."""
+    edge_id, counts = _edge_table(f, n_v)
+    manifold = counts[edge_id] == 2
+    he = np.flatnonzero(manifold)
+    he = he[np.argsort(edge_id[he], kind="stable")].reshape(-1, 2)
+    start = f.reshape(-1)
+    return he, start[he[:, 0]] == start[he[:, 1]], ~manifold.reshape(-1, 3).all(1)
+
+
+def _components(n: int, pairs: np.ndarray) -> tuple[int, np.ndarray]:
+    """Connected components of ``n`` nodes joined by ``(M, 2)`` index pairs: ``(count, label per node)``."""
+    graph = coo_matrix((np.ones(len(pairs), dtype=np.float32), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    n_comp, labels = connected_components(graph, directed=False)
+    return int(n_comp), labels
+
+
+def _zero_area(v: np.ndarray, f: np.ndarray, eps: float) -> np.ndarray:
+    """Faces with ~zero area for their size: height under ``2 * eps`` times the longest edge. Being
+    relative, this flags collinear or coincident corners at any scale but never a merely small face."""
+    tri = v[f]
+    e = tri[:, [1, 2, 0]] - tri
+    return np.linalg.norm(np.cross(e[:, 0], e[:, 1]), axis=1) <= 2.0 * eps * (e**2).sum(-1).max(1)
+
+
+def _count_nonmanifold_vertices(f: np.ndarray, he: np.ndarray, n_v: int) -> int:
+    """Vertices whose faces form more than one fan (e.g. two cones touching at the tip).
+
+    Faces sharing a manifold edge have their corners glued at both ends of that edge; a vertex is
+    manifold when all of its corners end up in one glued group.
+    """
+    start = f.reshape(-1)
+    end = he - he % 3 + (he % 3 + 1) % 3  # the corner each half-edge ends at
+    h0, h1, e0, e1 = he[:, 0], he[:, 1], end[:, 0], end[:, 1]
+    same = start[h0] == start[h1]
+    glue = np.stack([np.r_[h0, e0], np.r_[np.where(same, h1, e1), np.where(same, e1, h1)]], 1)
+    _, fan = _components(len(start), glue)
+    vertex_fan = np.unique(start * len(start) + fan)
+    return int((np.bincount(vertex_fan // len(start), minlength=n_v) > 1).sum())
+
+
+def _winding_numbers(points: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Generalized winding number of each point w.r.t. a closed triangle set: ±1 inside, 0 outside.
+
+    Sums the signed solid angles of the triangles (Van Oosterom & Strackee), in chunks of points so the
+    (points x triangles) working set stays near 250k pairs.
+    """
+    out = np.empty(len(points))
+    step = max(1, 250_000 // max(len(tris), 1))
+    for s in range(0, len(points), step):
+        r = tris[None] - points[s : s + step, None, None]  # (Q, T, corner, xyz)
+        a, b, c = r[:, :, 0], r[:, :, 1], r[:, :, 2]
+        la, lb, lc = (np.linalg.norm(x, axis=-1) for x in (a, b, c))
+        den = la * lb * lc + _dot(a, b) * lc + _dot(b, c) * la + _dot(c, a) * lb
+        out[s : s + step] = np.arctan2(_dot(a, np.cross(b, c)), den).sum(1) / (2.0 * np.pi)
+    return out
+
+
+def _inverted_components(
+    v: np.ndarray,
+    f: np.ndarray,
+    comp: np.ndarray,
+    n_comp: int,
+    he: np.ndarray,
+    clash: np.ndarray,
+    open_face: np.ndarray,
+    eps: float,
+) -> np.ndarray:
+    """Which components are inside out (bool per component).
+
+    Only shells are judged: closed, consistently wound components with non-negligible volume. A shell
+    nested inside an odd number of other shells is a cavity wall and must enclose negative volume; any
+    other shell must enclose positive volume. Nesting is the generalized winding number of one vertex of
+    the shell against every shell whose bounding box contains it, O(F) per such pair.
+    """
+    if n_comp == 0:
+        return np.zeros(0, dtype=bool)
+    tri = v[f]
+    t = tri - v.mean(0)  # a closed shell's volume ignores the origin; a central one keeps precision
+    vol = np.bincount(comp, weights=_dot(t[:, 0], np.cross(t[:, 1], t[:, 2])) / 6.0, minlength=n_comp)
+    order = np.argsort(comp, kind="stable")
+    first = np.searchsorted(comp[order], np.arange(n_comp))
+    lo = np.minimum.reduceat(tri.min(1)[order], first)
+    hi = np.maximum.reduceat(tri.max(1)[order], first)
+    closed = np.bincount(comp, weights=open_face, minlength=n_comp) == 0
+    consistent = np.bincount(comp[he[clash, 0] // 3], minlength=n_comp) == 0
+    shells = np.flatnonzero(closed & consistent & (np.abs(vol) > eps * (hi - lo).max(1) ** 3))
+    probe = v[f[order[first], 0]]
+    depth = np.zeros(n_comp, dtype=np.int64)
+    for d in shells:
+        inner = shells[(shells != d) & np.all(lo[shells] >= lo[d], 1) & np.all(hi[shells] <= hi[d], 1)]
+        if len(inner):
+            depth[inner] += np.abs(_winding_numbers(probe[inner], tri[comp == d])) > 0.5
+    inverted = np.zeros(n_comp, dtype=bool)
+    inverted[shells] = vol[shells] * np.where(depth[shells] % 2 == 0, 1.0, -1.0) < 0
+    return inverted
+
+
+# Self-intersection broad phase: above this many candidate face pairs the test is skipped (and reported)
+# rather than risk O(F^2) time; candidates are tested in batches of _SELF_HIT_CHUNK to bound memory.
+_SELF_HIT_MAX_PAIRS = 30_000_000
+_SELF_HIT_CHUNK = 1 << 18
+
+
+def _inside(x: np.ndarray, tri: np.ndarray, n: np.ndarray, tol: float) -> np.ndarray:
+    """Are points ``x`` (in each triangle's plane) inside it by more than ``tol`` from every edge?
+    ``n`` is the triangle's normal from its own corner order."""
+    unit = n / np.linalg.norm(n, axis=1, keepdims=True)
+    inside = np.ones(len(x), dtype=bool)
+    for k in range(3):
+        e = tri[:, (k + 1) % 3] - tri[:, k]
+        inside &= _dot(unit, np.cross(e, x - tri[:, k])) > tol * np.linalg.norm(e, axis=1)
+    return inside
+
+
+def _coplanar_overlap(t1: np.ndarray, t2: np.ndarray, n1: np.ndarray, n2: np.ndarray, tol: float) -> np.ndarray:
+    """Coplanar triangle pairs overlap with area: one centroid lies inside the other, or two edges cross."""
+    hit = _inside(t1.mean(1), t2, n2, tol) | _inside(t2.mean(1), t1, n1, tol)
+    unit = n1 / np.linalg.norm(n1, axis=1, keepdims=True)
+
+    def side(a: np.ndarray, b: np.ndarray, x: np.ndarray) -> np.ndarray:  # side of line ab, tol dead zone
+        e = b - a
+        d = _dot(unit, np.cross(e, x - a)) / np.linalg.norm(e, axis=1)
+        return np.where(np.abs(d) <= tol, 0.0, np.sign(d))
+
+    for i in range(3):
+        p, q = t1[:, i], t1[:, (i + 1) % 3]
+        for j in range(3):
+            u, w = t2[:, j], t2[:, (j + 1) % 3]
+            hit |= (side(p, q, u) * side(p, q, w) < 0) & (side(u, w, p) * side(u, w, q) < 0)
+    return hit
+
+
+def _triangles_cross(t1: np.ndarray, t2: np.ndarray, tol: float) -> np.ndarray:
+    """Do the non-degenerate triangle pairs ``(P, 3, 3)`` cross? Contact within ``tol`` of a plane or an
+    edge counts as touching, so float noise on coplanar or abutting faces is never reported."""
+    n1 = np.cross(t1[:, 1] - t1[:, 0], t1[:, 2] - t1[:, 0])
+    n2 = np.cross(t2[:, 1] - t2[:, 0], t2[:, 2] - t2[:, 0])
+    # Signed distance of each corner to the other triangle's plane, and its side with a tol dead zone.
+    d2 = _dot(n1[:, None], t2 - t1[:, :1]) / np.linalg.norm(n1, axis=1, keepdims=True)
+    d1 = _dot(n2[:, None], t1 - t2[:, :1]) / np.linalg.norm(n2, axis=1, keepdims=True)
+    s1 = np.where(np.abs(d1) <= tol, 0.0, np.sign(d1))
+    s2 = np.where(np.abs(d2) <= tol, 0.0, np.sign(d2))
+    hit = np.zeros(len(t1), dtype=bool)
+    # Triangles in general position cross iff an edge of one passes through the other's interior.
+    for k in range(3):
+        k2 = (k + 1) % 3
+        for p, d, s, t, n in ((t2, d2, s2, t1, n1), (t1, d1, s1, t2, n2)):
+            m = s[:, k] * s[:, k2] < 0
+            if m.any():
+                frac = d[m, k] / (d[m, k] - d[m, k2])
+                hit[m] |= _inside(p[m, k] + frac[:, None] * (p[m, k2] - p[m, k]), t[m], n[m], tol)
+    coplanar = (s2 == 0).all(1)
+    if coplanar.any():
+        hit[coplanar] |= _coplanar_overlap(t1[coplanar], t2[coplanar], n1[coplanar], n2[coplanar], tol)
+    return hit
+
+
+def _count_self_intersections(v: np.ndarray, f: np.ndarray, tol: float) -> int | None:
+    """Count pairs of non-degenerate faces that share no vertex yet cross; None when skipped.
+
+    Broad phase: a uniform grid with cells about the median face size. Every face is binned into each
+    cell its bounding box overlaps, and a pair is tested only in the cell holding the low corner of the
+    overlap of their boxes, so no pair is tested twice. Cost is O(F log F + P) for P candidate pairs,
+    O(F) when face sizes are even (marching-tetrahedra output); a few huge faces coarsen the grid and P
+    can approach F^2, so above ``_SELF_HIT_MAX_PAIRS`` the test is skipped. Faces sharing a vertex are
+    never tested, so a fold between neighbouring faces goes unseen; crossings shallower than ``tol``
+    count as touching.
+    """
+    n = len(f)
+    if n < 2:
+        return 0
+    tri = v[f]
+    lo, hi = tri.min(1), tri.max(1)
+    origin = lo.min(0)
+    cell = max(float(np.median((hi - lo).max(1))), tol, 1e-300)
+    # Coarsen until binning is O(F) and keys fit in int64. tol >= 8 eps * extent bounds extent / cell,
+    # so this ends in well under 64 doublings.
+    for _ in range(64):
+        c0, c1 = np.floor((lo - origin) / cell), np.floor((hi - origin) / cell)
+        if (c1 - c0 + 1).prod(1).sum() <= 8 * n + 1024 and (c1.max(0) + 1).prod() < 2.0**62:
+            break
+        cell *= 2.0
+    c0, c1 = c0.astype(np.int64), c1.astype(np.int64)
+    dims, span = c1.max(0) + 1, c1 - c0 + 1
+    per_face = span.prod(1)
+    face = np.repeat(np.arange(n), per_face)
+    local = np.arange(len(face)) - np.repeat(np.cumsum(per_face) - per_face, per_face)
+    sx, sy = span[face, 0], span[face, 1]
+    cells = c0[face] + np.stack([local % sx, local // sx % sy, local // (sx * sy)], 1)
+    key = (cells[:, 0] * dims[1] + cells[:, 1]) * dims[2] + cells[:, 2]
+    order = np.argsort(key, kind="stable")
+    key, face = key[order], face[order]
+    start = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+    stop = np.repeat(np.r_[start[1:], len(key)], np.diff(np.r_[start, len(key)]))
+    later = stop - np.arange(len(key)) - 1  # entries after this one in the same cell
+    total = int(later.sum())
+    if total > _SELF_HIT_MAX_PAIRS:
+        return None
+    cuts = np.searchsorted(np.cumsum(later), np.arange(_SELF_HIT_CHUNK, total, _SELF_HIT_CHUNK))
+    bounds = np.r_[0, cuts, len(key)]
+    hits = 0
+    for e0, e1 in zip(bounds[:-1], bounds[1:], strict=True):
+        cnt = later[e0:e1]
+        if cnt.sum() == 0:
+            continue
+        a = np.repeat(np.arange(e0, e1), cnt)
+        b = a + 1 + np.arange(len(a)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        i, j = face[a], face[b]
+        low = np.maximum(lo[i], lo[j])
+        home = np.floor((low - origin) / cell).astype(np.int64)
+        keep = np.all(low <= np.minimum(hi[i], hi[j]), 1)
+        keep &= (home[:, 0] * dims[1] + home[:, 1]) * dims[2] + home[:, 2] == key[a]
+        keep &= ~(f[i][:, :, None] == f[j][:, None, :]).any((1, 2))
+        hits += int(_triangles_cross(tri[i[keep]], tri[j[keep]], tol).sum())
+    return hits
 
 
 def _tri_areas(v: np.ndarray, f: np.ndarray) -> np.ndarray:
@@ -688,38 +1031,84 @@ def _is_stable(v: np.ndarray, com: np.ndarray, up_axis: int) -> bool:
 
 
 def validate_mesh(vertices: np.ndarray, faces: np.ndarray, *, up_axis: int = 1) -> ValidationReport:
-    """Run structural / physical checks on a triangle mesh."""
+    """Run structural / physical checks on a triangle mesh and say whether it is a usable asset.
+
+    Besides the original checks (watertight, Euler characteristic, area, volume, centre of mass,
+    bounding box, printable thickness, stability) it counts what breaks export, rigging or 3D printing:
+    non-manifold vertices, degenerate and duplicate faces, inconsistent winding, inside-out shells and
+    self-intersections. Each adds a warning, so ``report.ok`` turns false; the component count is
+    information only. Tolerances follow the vertex dtype, so a float32 mesh gets float32 slack. Cost is
+    O(F log F) plus the self-intersection test (see ``_count_self_intersections``).
+
+    Raises:
+        ValueError: if vertices are not finite ``(V, 3)`` or faces are not ``(F, 3)`` integer indices
+            into them. An empty mesh is not an error: its report carries the "empty mesh" warning.
+    """
     warnings: list[str] = []
     n_v, n_f = len(vertices), len(faces)
     if n_v == 0 or n_f == 0:
         return ValidationReport(
             False, 0, 0, 0, 0.0, 0.0, (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), False, ["empty mesh"]
         )
+    v, f, eps = _mesh_arrays(vertices, faces)
 
-    counts = _edge_counts(faces)
-    boundary = [e for e, n in counts.items() if n == 1]
-    nonmanifold = [e for e, n in counts.items() if n > 2]
+    _, counts = _edge_table(f, n_v)
+    boundary, nonmanifold = int((counts == 1).sum()), int((counts > 2).sum())
     watertight = not boundary and not nonmanifold
     if boundary:
-        warnings.append(f"{len(boundary)} boundary edges (holes) — not watertight")
+        warnings.append(f"{boundary} boundary edges (holes) — not watertight")
     if nonmanifold:
-        warnings.append(f"{len(nonmanifold)} non-manifold edges")
+        warnings.append(f"{nonmanifold} non-manifold edges")
 
     euler = n_v - len(counts) + n_f
-    area = float(_tri_areas(vertices, faces).sum())
-    volume, com = _volume_and_com(vertices, faces)
+    area = float(_tri_areas(v, f).sum())
+    volume, com = _volume_and_com(v, f)
     if volume < 1e-8:
         warnings.append("near-zero volume — degenerate or open surface")
 
-    bbox_min = vertices.min(axis=0)
-    bbox_max = vertices.max(axis=0)
+    bbox_min = v.min(axis=0)
+    bbox_max = v.max(axis=0)
     dims = bbox_max - bbox_min
     if float(dims.min()) < 1e-4:
         warnings.append("paper-thin in one axis — no printable thickness")
 
-    stable = _is_stable(vertices, com, up_axis)
+    stable = _is_stable(v, com, up_axis)
     if not stable:
         warnings.append("center of mass outside base — will tip over")
+
+    # Topology uses faces with three distinct corners; a repeated corner leaves no real edges to judge.
+    repeated = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+    topo = f[~repeated]
+    zero = _zero_area(v, topo, eps)
+    he, clash, open_face = _manifold_edges(topo, n_v)
+    n_comp, comp = _components(len(topo), he // 3)
+    fans = _count_nonmanifold_vertices(topo, he, n_v)
+    degenerate = int(repeated.sum() + zero.sum())
+    duplicates = len(topo) - len(np.unique(np.sort(topo, 1), axis=0))
+    inverted = int(_inverted_components(v, topo, comp, n_comp, he, clash, open_face, eps).sum())
+    for n, what in (
+        (fans, "non-manifold vertices (faces around a vertex form more than one fan)"),
+        (degenerate, "degenerate faces (repeated corner or zero area)"),
+        (duplicates, "duplicate faces"),
+        (int(clash.sum()), "edges with inconsistent winding"),
+        (inverted, "inside-out closed components"),
+    ):
+        if n:
+            warnings.append(f"{n} {what}")
+    crossings = _count_self_intersections(v, topo[~zero], 8.0 * eps * float(np.abs(v).max()))
+    if crossings is None:
+        warnings.append(f"self-intersection check skipped: over {_SELF_HIT_MAX_PAIRS} candidate face pairs")
+    elif crossings:
+        warnings.append(f"{crossings} self-intersecting face pairs")
+
+    try:
+        import trimesh
+
+        mesh = trimesh.Trimesh(vertices=v, faces=f, process=False)
+        if bool(mesh.is_watertight) != bool(watertight):
+            warnings.append("trimesh watertight check disagrees with the edge table")
+    except Exception:
+        pass
 
     return ValidationReport(
         watertight=watertight,
@@ -734,7 +1123,131 @@ def validate_mesh(vertices: np.ndarray, faces: np.ndarray, *, up_axis: int = 1) 
         dimensions=tuple(float(x) for x in dims),
         stable=stable,
         warnings=warnings,
+        boundary_edges=boundary,
+        nonmanifold_edges=nonmanifold,
+        nonmanifold_vertices=fans,
+        degenerate_faces=degenerate,
+        duplicate_faces=duplicates,
+        inconsistent_edges=int(clash.sum()),
+        inverted_components=inverted,
+        n_components=n_comp,
+        component_sizes=tuple(sorted(np.bincount(comp, minlength=n_comp).tolist(), reverse=True)),
+        self_intersections=crossings,
     )
+
+
+def _consistent_flips(n: int, pairs: np.ndarray, clash: np.ndarray, comp: np.ndarray, n_comp: int) -> np.ndarray:
+    """Faces to flip so the two faces on every manifold edge traverse it in opposite directions.
+
+    A breadth-first tree from a virtual root through the first face of each component fixes every face
+    relative to its component's first face: flip = XOR of the clash flags on its tree path, gathered by
+    pointer jumping in O(F log F). Each component then keeps whichever orientation needs fewer flips (a
+    tie keeps the first face's). A non-orientable component keeps some clashes; validate_mesh reports them.
+    """
+    if n == 0 or len(pairs) == 0:
+        return np.zeros(n, dtype=bool)
+    roots = np.unique(comp, return_index=True)[1]
+    rows, cols = np.r_[pairs[:, 0], np.full(len(roots), n)], np.r_[pairs[:, 1], roots]
+    graph = coo_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(n + 1, n + 1)).tocsr()
+    _, parent = breadth_first_order(graph, n, directed=False, return_predecessors=True)
+    parent[n] = n
+    # Clash flag of each tree edge (face, parent): look the face pair up among the manifold-edge pairs.
+    key = np.minimum(pairs[:, 0], pairs[:, 1]) * (n + 1) + np.maximum(pairs[:, 0], pairs[:, 1])
+    order = np.argsort(key)
+    face = np.arange(n)
+    tree_key = np.minimum(face, parent[:n]) * (n + 1) + np.maximum(face, parent[:n])
+    edge = order[np.minimum(np.searchsorted(key[order], tree_key), len(order) - 1)]
+    flip = np.zeros(n + 1, dtype=bool)
+    flip[:n] = (parent[:n] != n) & clash[edge]
+    p = parent
+    for _ in range(64):  # each round doubles the path length covered, so 64 rounds cover any mesh
+        if (p == n).all():
+            break
+        flip, p = flip ^ flip[p], p[p]
+    flip = flip[:n]
+    flip ^= (2 * np.bincount(comp, weights=flip, minlength=n_comp) > np.bincount(comp, minlength=n_comp))[comp]
+    return flip
+
+
+def repair_mesh(
+    vertices: np.ndarray, faces: np.ndarray, *, min_component_faces: int = 0
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Fix the defects validate_mesh reports that have a safe, deterministic fix.
+
+    In order: weld coincident vertices (``_weld_vertices``, which also drops faces left with a repeated
+    corner); drop zero-area faces and duplicate faces (the first copy stays); drop components with fewer
+    than ``min_component_faces`` faces; make winding consistent within each component (BFS over manifold
+    edges, flipping the minority); flip closed shells that are inside out for their nesting (an outer
+    skin must face out, a cavity wall in); remove unreferenced vertices.
+
+    It never fills holes or resolves self-intersections, and dropping a zero-area face whose corners are
+    distinct leaves a zero-width hole, so validate the result. A clean mesh comes back unchanged (same
+    order, same dtype) with an empty log. Every step is vectorized or bounded by the face count.
+
+    Returns:
+        ``(vertices, faces, log)``: vertices keep a float input dtype (else float64), faces are int64,
+        and ``log`` has one line per change made.
+
+    Raises:
+        ValueError: on malformed input (see validate_mesh) or a negative ``min_component_faces``.
+    """
+    if min_component_faces < 0:
+        raise ValueError(f"min_component_faces must be >= 0, got {min_component_faces}")
+    _, f, eps = _mesh_arrays(vertices, faces)
+    v = np.asarray(vertices)
+    if not np.issubdtype(v.dtype, np.floating):
+        v = v.astype(np.float64)
+    log: list[str] = []
+
+    n_v, n_f = len(v), len(f)
+    v, f = _weld_vertices(v, f)
+    if len(v) < n_v:
+        log.append(f"welded {n_v - len(v)} coincident vertices")
+    if len(f) < n_f:
+        log.append(f"dropped {n_f - len(f)} faces with a repeated corner")
+    v64 = v.astype(np.float64)
+
+    zero = _zero_area(v64, f, eps)
+    if zero.any():
+        log.append(f"dropped {int(zero.sum())} zero-area faces")
+        f = f[~zero]
+    keep = np.sort(np.unique(np.sort(f, 1), axis=0, return_index=True)[1])
+    if len(keep) < len(f):
+        log.append(f"dropped {len(f) - len(keep)} duplicate faces")
+        f = f[keep]
+
+    def topology(f: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+        he, clash, open_face = _manifold_edges(f, len(v))
+        return he, clash, open_face, *_components(len(f), he // 3)
+
+    he, clash, open_face, n_comp, comp = topology(f)
+    size = np.bincount(comp, minlength=n_comp)
+    small = size < min_component_faces
+    if small.any():
+        log.append(
+            f"dropped {int(small.sum())} components under {min_component_faces} faces ({size[small].sum()} faces)"
+        )
+        f = f[~small[comp]]
+        he, clash, open_face, n_comp, comp = topology(f)
+
+    flip = _consistent_flips(len(f), he // 3, clash, comp, n_comp)
+    if flip.any():
+        log.append(f"flipped {int(flip.sum())} faces to make winding consistent")
+        f[flip] = f[flip][:, [0, 2, 1]]
+        he, clash, open_face, n_comp, comp = topology(f)
+
+    inside_out = _inverted_components(v64, f, comp, n_comp, he, clash, open_face, eps)
+    if inside_out.any():
+        flip = inside_out[comp]
+        log.append(f"flipped {int(inside_out.sum())} inside-out closed components ({int(flip.sum())} faces)")
+        f[flip] = f[flip][:, [0, 2, 1]]
+
+    used = np.zeros(len(v), dtype=bool)
+    used[f.reshape(-1)] = True
+    if not used.all():
+        log.append(f"removed {int((~used).sum())} unreferenced vertices")
+        v, f = v[used], (np.cumsum(used) - 1)[f]
+    return v, f, log
 
 
 PointFn = Callable[[Tensor], Tensor]  # (R, S, 3) -> (R, S, C)

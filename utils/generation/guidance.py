@@ -32,6 +32,10 @@ class GuidanceConfig:
     slg_scale: float = 0.0
     slg_blocks: tuple[int, ...] = ()
     slg_window: tuple[float, float] = (0.01, 0.30)
+    # Autoguidance (Karras et al. 2024): guide away from a weaker model of the same task (an earlier or smaller
+    # checkpoint sharing the latent and text spaces) rather than from the unconditional branch.
+    autoguide_scale: float = 0.0
+    guide_model: Any = None
     ideas: Any = None  # utils.ideas.IdeaStack; its "delta" ideas reshape the CFG direction
 
     @classmethod
@@ -63,6 +67,10 @@ class GuidanceConfig:
     @property
     def pag(self) -> bool:
         return self.pag_scale != 0.0 and bool(self.pag_blocks)
+
+    @property
+    def autoguide(self) -> bool:
+        return self.autoguide_scale != 0.0 and self.guide_model is not None
 
     def cfg_active(self, sigma: float | None) -> bool:
         """Guidance interval: CFG only for noise levels ``sigma`` in ``(lo, hi]``."""
@@ -300,7 +308,8 @@ def batched_cfg_forward(
 ) -> torch.Tensor:
     """Guided prediction from one batched forward (same math as separate per-branch forwards).
 
-    Skip-layer guidance needs its own forward because it drops whole blocks. Outside the guidance
+    Skip-layer guidance needs its own forward because it drops whole blocks, and autoguidance one of its
+    weaker ``guide_model`` (same conditional kwargs, any step). Outside the guidance
     interval the uncond branch is skipped, except with a block cache, whose cached residuals need a
     fixed batch layout. ``amp`` runs the forwards under CUDA autocast (``autocast_dtype``, default
     bf16 when supported, else fp16) and returns ``x.dtype``; ignored off-GPU.
@@ -312,12 +321,12 @@ def batched_cfg_forward(
     if amp and x.is_cuda:
         amp_dtype = autocast_dtype or (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
 
-    def _forward(xb: torch.Tensor, tb: torch.Tensor, **kw: Any) -> torch.Tensor:
+    def _forward(xb: torch.Tensor, tb: torch.Tensor, *, net: torch.nn.Module = model, **kw: Any) -> torch.Tensor:
         if amp_dtype is None:
-            out = model(xb, tb, **kw)
+            out = net(xb, tb, **kw)
         else:
             with torch.autocast("cuda", dtype=amp_dtype):
-                out = model(xb, tb, **kw).to(x.dtype)
+                out = net(xb, tb, **kw).to(x.dtype)
         return out[:, : x.shape[1]]
 
     in_interval = g.cfg_active(sigma)
@@ -353,6 +362,8 @@ def batched_cfg_forward(
         perturbed.append((g.pag_scale, out_pag))
     if g.slg_active(step, total_steps):
         perturbed.append((g.slg_scale, _forward(x, t_batch, skip_blocks=g.slg_blocks, **model_kwargs_cond)))
+    if g.autoguide:
+        perturbed.append((g.autoguide_scale, _forward(x, t_batch, net=g.guide_model, **model_kwargs_cond)))
     return combine_guided_prediction(
         out_cond,
         out_uncond,

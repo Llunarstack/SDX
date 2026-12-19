@@ -688,6 +688,51 @@ def test_atomic_save_keeps_previous_checkpoint_when_write_crashes(tmp_path, monk
     assert [p.name for p in tmp_path.iterdir()] == ["last.pt"]
 
 
+def test_new_checkpoint_loads_weights_only(tmp_path):
+    import random
+    from dataclasses import asdict
+
+    import numpy as np
+    from config.train_config import TrainConfig
+    from utils.modeling.checkpoints import (
+        atomic_torch_save,
+        hydrate_train_config,
+        load_checkpoint_file,
+        rng_state,
+        set_rng_state,
+    )
+
+    path = tmp_path / "plain.pt"
+    cfg = TrainConfig(model_name="DiT-B/2-Text", image_size=128)
+    atomic_torch_save({"model": {"w": torch.zeros(2)}, "config": asdict(cfg), "rng": rng_state(), "steps": 3}, path)
+    raw = torch.load(path, map_location="cpu", weights_only=True)
+    assert raw["config"]["image_size"] == 128
+    assert isinstance(raw["rng"]["numpy"][1], list)
+    loaded = load_checkpoint_file(path)
+    hydrated = hydrate_train_config(loaded["config"])
+    assert hydrated.model_name == "DiT-B/2-Text"
+    assert hydrated.image_size == 128
+    set_rng_state(loaded["rng"])
+    first = (random.random(), float(np.random.rand()), float(torch.rand(())))
+    set_rng_state(loaded["rng"])
+    second = (random.random(), float(np.random.rand()), float(torch.rand(())))
+    assert first == second
+
+
+def test_legacy_pickled_train_config_still_loads(tmp_path):
+    import pickle
+
+    from config.train_config import TrainConfig
+    from utils.modeling.checkpoints import atomic_torch_save, hydrate_train_config, load_checkpoint_file
+
+    path = tmp_path / "legacy.pt"
+    atomic_torch_save({"config": TrainConfig(image_size=64), "steps": 1}, path)
+    with pytest.raises(pickle.UnpicklingError):
+        torch.load(path, map_location="cpu", weights_only=True)
+    loaded = load_checkpoint_file(path)
+    assert hydrate_train_config(loaded["config"]).image_size == 64
+
+
 def test_old_checkpoint_resumes_with_warnings(caplog):
     import logging
 
@@ -756,9 +801,11 @@ def test_run_manifest_records_environment_and_dataset(tmp_path):
     (data / "a.png").write_bytes(b"x")
     (data / "a.txt").write_text("a cat", encoding="utf-8")
     write_run_manifest(tmp_path, TrainConfig(data_path=str(data)), logging.getLogger("test"))
+    assert (tmp_path / "config.train.json").is_file()
     m = json.loads((tmp_path / "run_manifest.json").read_text(encoding="utf-8"))
     assert m["packages"]["torch"] and m["dataset"]["files"] == 2 and m["config"]["data_path"] == str(data)
-    assert {"git", "argv", "system", "seed", "cudnn_version"} <= m.keys()
+    assert {"git", "argv", "system", "seed", "cudnn_version", "resume_checkpoint"} <= m.keys()
+    assert m["resume_checkpoint"] == {}
     before = dataset_fingerprint(data)["sha256"]
     (data / "a.txt").write_text("a black cat", encoding="utf-8")
     assert dataset_fingerprint(data)["sha256"] != before
@@ -1051,3 +1098,15 @@ def test_readiness_check_end_to_end_on_cpu(tmp_path):
     status = {c["name"]: c["status"] for c in rep["checks"]}
     assert rep["ready"], status
     assert status["throughput"] == "SKIP" and Path(rep["path"]).is_file()
+
+
+def test_train_rejects_enhanced_dit_on_the_text_path():
+    from config.train_config import TrainConfig
+
+    from train import main, reject_enhanced_dit_model
+
+    reject_enhanced_dit_model("DiT-XL/2-Text")
+    with pytest.raises(ValueError, match="EnhancedDiT"):
+        reject_enhanced_dit_model("EnhancedDiT-XL/2")
+    with pytest.raises(ValueError, match=r"scripts\.tools enhanced"):
+        main(TrainConfig(model_name="EnhancedDiT-B/2"))

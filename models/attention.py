@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .dit import MoEProjection, timestep_embedding
+from .triton_ops import GELU, RMSNorm, SiLU, triton_apply_rope
 
 try:
     import xformers.ops as xops
@@ -120,8 +121,8 @@ class SelfAttention(nn.Module):
         self.rope = RoPE2D(self.head_dim, base=self.rope_base) if self.use_rope else None
         self.kv_merge_factor = int(kv_merge_factor)
         # QK-norm (SD3.5-style): per-head RMSNorm on Q and K for training stability.
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
+        self.q_norm = RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=qk_norm_eps) if qk_norm else None
 
     def forward(
         self,
@@ -143,7 +144,13 @@ class SelfAttention(nn.Module):
         it a square patch grid of ``num_patch_tokens`` is assumed.
         """
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
+        packed = self.qkv(x)
+        try:
+            from einops import rearrange
+
+            qkv = rearrange(packed, "b n (three h d) -> b n three h d", three=3, h=self.num_heads)
+        except ImportError:
+            qkv = packed.reshape(B, N, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(2)
         v_tokens = v
         if self.q_norm is not None:
@@ -229,7 +236,7 @@ class SSMTokenMixer(nn.Module):
             padding=self.kernel_size // 2,
             groups=hidden_size,
         )
-        self.act = nn.GELU()
+        self.act = GELU()
         self.out_proj = nn.Linear(hidden_size, hidden_size)
         self.dropout = nn.Dropout(dropout)
 
@@ -245,9 +252,16 @@ def linear_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, eps: 
     cannot cross zero the way raw ``Q K^T`` does.
     """
     q, k = F.elu(q.float()) + 1.0, F.elu(k.float()) + 1.0
-    kv = torch.einsum("bhnd,bhne->bhde", k, v.float())
-    num = torch.einsum("bhnd,bhde->bhne", q, kv)
-    den = torch.einsum("bhnd,bhd->bhn", q, k.sum(dim=2)).unsqueeze(-1) + eps
+    try:
+        from opt_einsum import contract
+
+        kv = contract("bhnd,bhne->bhde", k, v.float())
+        num = contract("bhnd,bhde->bhne", q, kv)
+        den = contract("bhnd,bhd->bhn", q, k.sum(dim=2)).unsqueeze(-1) + eps
+    except ImportError:
+        kv = torch.einsum("bhnd,bhne->bhde", k, v.float())
+        num = torch.einsum("bhnd,bhde->bhne", q, kv)
+        den = torch.einsum("bhnd,bhd->bhn", q, k.sum(dim=2)).unsqueeze(-1) + eps
     return (num / den).to(dtype=v.dtype)
 
 
@@ -291,8 +305,8 @@ class LinearCompressedAttention(nn.Module):
 
         self.kv_compress = nn.Linear(hidden_size, context_size, bias=False)
 
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
 
         nn.init.xavier_uniform_(self.q_proj.weight)
         nn.init.xavier_uniform_(self.k_proj.weight)
@@ -347,8 +361,8 @@ class LocalWindowAttention(nn.Module):
         self.qkv = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
         self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
 
         if self.num_global > 0:
             self.global_tokens = nn.Parameter(torch.randn(1, self.num_global, hidden_size) * 0.02)
@@ -462,6 +476,10 @@ def apply_rope2d(
         cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)  # (N, 1, D): broadcast over heads
     cos = cos.to(dtype=q.dtype, device=q.device)
     sin = sin.to(dtype=q.dtype, device=q.device)
+    q_fast = triton_apply_rope(q, cos, sin)
+    k_fast = triton_apply_rope(k, cos, sin)
+    if q_fast is not None and k_fast is not None:
+        return q_fast, k_fast
     return q * cos + _rotate_half(q) * sin, k * cos + _rotate_half(k) * sin
 
 
@@ -659,13 +677,13 @@ class TACA(nn.Module):
         self.v_proj = nn.Linear(text_dim, hidden_size, bias=False)
         self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
 
         t_emb_dim = 64
         self.t_embed = nn.Sequential(
             nn.Linear(t_emb_dim, t_emb_dim * 2),
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(t_emb_dim * 2, 1),
             nn.Tanh(),
         )

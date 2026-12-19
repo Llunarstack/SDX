@@ -108,6 +108,15 @@ Mono is `(n,)`. Stereo is channel-first `(2, n)`, row 0 left and row 1 right, as
 Helpers in `utils/audio` take and return this layout. `pipelines.video.controls._write_wav` takes `(n, 2)`
 frames, so transpose only when writing a file, as `genesis scene-edit` does with `scene.mix().T`.
 
+## Counterfactual edits
+
+An edit changes one cause of one object and is judged against the factual clip, which stays the rollback
+point. Every difference must lie in the cause's future: events of other objects keep their times and payloads,
+frames before the earliest changed motion event and samples before the earliest changed sound are
+byte-identical, and so are other objects' stems and every pixel outside the edited object's footprint.
+`pipelines.counterfactual_event` names a dropped ball's events `<id>:hold`, `release`, `impact<k>`,
+`sound<k>` and `rest`. A sound event follows its impact by the sound's travel time to the camera.
+
 ## SdxProjectV0 (`.sdx` directory or zip)
 
 A project is a folder (or zip of the same layout):
@@ -146,4 +155,19 @@ project.sdx/
 }
 ```
 
-Export targets (v0): flat PNG always; transparent PNG per layer; PSD/ORA deferred (documented as missing until implemented).
+Export targets (v0): flat PNG always; transparent PNG per layer; OpenRaster `.ora` (`utils/generation/export_ora.py`, `genesis ora`); minimal multi-layer PSD (`utils/generation/export_psd.py`, `genesis psd`). Prefer ORA for editor round-trips.
+
+## Timeline (`sdx.timeline.v1`)
+
+Canonical implementation: [`utils/world/timeline.py`](../../utils/world/timeline.py). Each event has an `id`, `kind`, optional `object_id`, `after` predecessor ids, `offset` as a rational-second string, and a JSON `payload`. Onset is the latest predecessor onset plus offset, or the offset from zero. Frame and sample indices are the first tick at or after onset. `SdxProjectV0.project.json` does not currently serialize this graph; harnesses such as `pipelines/counterfactual_event.py` build a `Timeline` in memory. See [WORLD.md](WORLD.md).
+
+```json
+{
+  "schema": "sdx.timeline.v1",
+  "fps": "24",
+  "sample_rate": 48000,
+  "events": [
+    {"id": "release", "kind": "release", "offset": "0", "after": [], "object_id": "ball", "payload": {}}
+  ]
+}
+```

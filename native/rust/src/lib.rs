@@ -72,14 +72,14 @@ pub unsafe extern "C" fn sdx_squaredcos_beta_schedule_v2_f64(out: *mut f64, n: u
     0
 }
 
-/// Cosine schedule (Nichol & Dhariwal, s = 0.01).
+/// Cosine schedule (Nichol & Dhariwal, s = 0.008), same as squaredcos v2.
 #[no_mangle]
 pub unsafe extern "C" fn sdx_cosine_beta_schedule_f64(out: *mut f64, n: usize) -> i32 {
     if out.is_null() || n == 0 {
         return -2;
     }
     let nf = n as f64;
-    let ab = |i: usize| ((i as f64 / nf + 0.01) / 1.01 * FRAC_PI_2).cos().powi(2);
+    let ab = |i: usize| ((i as f64 / nf + 0.008) / 1.008 * FRAC_PI_2).cos().powi(2);
     let ab0 = ab(0);
     for (i, o) in slice::from_raw_parts_mut(out, n).iter_mut().enumerate() {
         let a1 = ab(i) / ab0;

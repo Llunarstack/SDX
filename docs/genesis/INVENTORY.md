@@ -1,5 +1,10 @@
 # Genesis subsystem inventory (living)
 
+V15 status labels live in [`docs/v15/capabilities.json`](../v15/capabilities.json) and
+[`docs/v15/README.md`](../v15/README.md). Many rows below marked I+T are helper modules whose only
+importers are their own tests. An I+T helper is not a product capability. Prefer the V15 inventory
+for program status.
+
 Status: **I+T** implemented+tested · **I-U** implemented-untrained · **Exp** experimental · **Missing**
 
 | Subsystem | Path | Status |
@@ -37,6 +42,8 @@ Status: **I+T** implemented+tested · **I-U** implemented-untrained · **Exp** e
 | Creative intent | `utils/prompt/creative_intent.py` | I+T |
 | Acoustic DNA | `utils/audio/acoustic_dna.py` | I+T |
 | Counterfactuals | `data/counterfactual.py` | I+T |
+| Editable scene (§54 B) | `pipelines/scene_edit.py` | I+T (deterministic) |
+| Counterfactual event (§54 F) | `pipelines/counterfactual_event.py` | I+T (deterministic) |
 | Mistake bank | `data/mistake_bank.py` | I+T |
 | Curriculum | `training/curriculum.py` | I+T |
 | Video temporal memory | `pipelines/video/temporal_memory.py` | I+T |
@@ -139,5 +146,6 @@ Status: **I+T** implemented+tested · **I-U** implemented-untrained · **Exp** e
 | Trained audio/video products | — | Missing |
 | Photopea live automation | — | Blocked (needs CDP bridge) |
 
-Living test suite: `tests/test_genesis*.py` (waves through 870+).
-Recent I+T helpers: RGB blend modes (vivid/pin/hard-mix), audio waveshapers, video NaN-safe stats, prompt joiners, agentic distances/correlations, world IoU family (IoU/GIoU/DIoU/CIoU) — still Missing: trained audio/video products; Photopea CDP Blocked.
+`tests/test_genesis_wave*.py` covers many disconnected helpers. Passing those tests does not mean
+the helper is wired into `sample.py` or `train.py`. Still missing: trained audio/video products.
+Photopea CDP remains blocked. See [`docs/v15/audit/wave_triage.md`](../v15/audit/wave_triage.md).

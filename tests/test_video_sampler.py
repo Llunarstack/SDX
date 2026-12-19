@@ -1,9 +1,11 @@
-"""``sample_video_latents``: timestep grid, exactness on straight flows, Heun on curved flows, CFG and I2V lock."""
+"""``sample_video_latents``: timestep grid, exactness on straight flows, Heun on curved flows, CFG, I2V lock and
+continuation from clean context frames (``context_latents``, ``extend_video_latents``)."""
 
 from __future__ import annotations
 
+import pytest
 import torch
-from pipelines.video.neural_sample import sample_video_latents, video_timestep_grid
+from pipelines.video.neural_sample import extend_video_latents, sample_video_latents, video_timestep_grid
 
 SHAPE = (1, 4, 3, 4, 4)
 
@@ -134,7 +136,72 @@ def test_i2v_output_frame0_is_exactly_the_given_latent():
         assert torch.equal(out[:, :, 0], lock)
 
 
+class _FrameSpy(torch.nn.Module):
+    """Unit velocity everywhere; records each forward's timesteps and input."""
+
+    in_channels = 4
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ts: list[torch.Tensor] = []
+        self.xs: list[torch.Tensor] = []
+
+    def forward(self, x, t, **_):
+        self.ts.append(t.clone())
+        self.xs.append(x.clone())
+        return torch.ones_like(x)
+
+
+def test_context_latents_are_given_at_timestep_zero_and_never_move():
+    ctx = torch.randn(1, 4, 2, 4, 4)
+    free = sample_video_latents(_FrameSpy(), frames=5, height=4, width=4, steps=3, seed=0)
+    for heun in (False, True):
+        spy = _FrameSpy()
+        out = sample_video_latents(spy, frames=5, height=4, width=4, steps=3, heun=heun, context_latents=ctx, seed=0)
+        assert torch.equal(out[:, :, :2], ctx)
+        torch.testing.assert_close(out[:, :, 2:], free[:, :, 2:])  # the other frames denoise as without context
+        for t in spy.ts:
+            assert t.shape == (1, 5) and (t[:, :2] == 0).all() and (t[:, 2:] == t[0, 2]).all() and t[0, 2] > 0
+    with pytest.raises(ValueError, match="not both"):
+        sample_video_latents(
+            _FrameSpy(), frames=5, height=4, width=4, context_latents=ctx, first_frame_latent=ctx[:, :, 0]
+        )
+    with pytest.raises(ValueError, match="0 < k < 2"):
+        sample_video_latents(_FrameSpy(), frames=2, height=4, width=4, context_latents=ctx)
+
+
+def test_extend_chains_windows_from_the_latest_frames():
+    spy = _FrameSpy()
+    clip = torch.randn(1, 4, 3, 4, 4)
+    out = extend_video_latents(spy, clip, 5, window=4, context_frames=2, steps=2)
+    assert out.shape == (1, 4, 8, 4, 4) and torch.equal(out[:, :, :3], clip)
+    firsts = spy.xs[::2]  # two Euler evaluations per window; the first sees the window's starting context
+    assert len(spy.xs) == 6 and len(firsts) == 3
+    for w, x in enumerate(firsts):
+        torch.testing.assert_close(x[:, :, :2], out[:, :, 1 + 2 * w : 3 + 2 * w])
+    with pytest.raises(ValueError, match="context_frames"):
+        extend_video_latents(spy, clip, 2, window=4, context_frames=4)
+
+
 # --- architecture (models/video_dit.py) ------------------------------------------------------------------------
+
+
+def test_per_frame_timesteps_equal_shared_ones_and_flag_given_frames():
+    from models.video_dit import PermanentVideoDiT_XS_2
+
+    torch.manual_seed(0)
+    model = PermanentVideoDiT_XS_2(context_dim=8).eval()
+    for p in model.parameters():
+        p.data.add_(0.05 * torch.randn_like(p))
+    x, ctx, t = torch.randn(2, 4, 3, 8, 8), torch.randn(2, 5, 8), torch.tensor([100, 800])
+    with torch.no_grad():
+        shared = model(x, t, context=ctx)
+        torch.testing.assert_close(model(x, t[:, None].expand(2, 3), context=ctx), shared)
+        given = t[:, None].expand(2, 3).clone()
+        given[:, 0] = 0
+        assert not torch.allclose(model(x, given, context=ctx), shared)
+    with pytest.raises(ValueError, match="t of shape"):
+        model(x, torch.zeros(2, 2, dtype=torch.long))
 
 
 def test_temporal_rope_scores_depend_only_on_frame_offset():

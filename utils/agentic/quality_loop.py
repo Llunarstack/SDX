@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import subprocess
@@ -23,6 +24,8 @@ from PIL import Image
 from utils.modeling.model_paths import repo_root as _sdx_repo_root
 from utils.prompt.rag import merge_facts_into_prompt
 from utils.quality import test_time_pick as ttp
+
+_LOG = logging.getLogger(__name__)
 
 # ==================================================================================================
 # inference_pipeline
@@ -725,44 +728,50 @@ class QualityGateRunner:
                 scores["clip"] = float(clip_scores[0]) if clip_scores else 0.0
                 if scores["clip"] < th.min_clip:
                     failures.append("clip")
-            except Exception:
+            except Exception as exc:
+                _LOG.warning("quality gate 'clip' could not run: %s: %s", type(exc).__name__, exc)
                 scores["clip"] = 0.0
                 failures.append("clip")
 
-        if th.min_hf_reward > 0:
+        # Model gates fail closed: an enabled gate whose scorer is missing (no weights) or raises adds
+        # "<name>_unavailable" instead of passing an image nobody checked. (HFRewardPanel reports a
+        # neutral 0.5 when no reward model ran, so "no parts" counts as missing too.)
+        def hf_reward(hf: Any) -> float | None:
+            br = hf.HFRewardPanel(device=device).score_breakdown(rgb_uint8, prompt=prompt)
+            return br.composite if br.parts else None
+
+        model_gates = (
+            ("hf_reward", th.min_hf_reward > 0, hf_reward, lambda v: v < th.min_hf_reward),
+            (
+                "nsfw",
+                th.max_nsfw < 1.0,
+                lambda hf: hf.score_nsfw_probability(rgb_uint8, device=device),
+                lambda v: v > th.max_nsfw,
+            ),
+            (
+                "watermark",
+                th.max_watermark < 1.0,
+                lambda hf: hf.score_watermark_probability(rgb_uint8, device=device),
+                lambda v: v > th.max_watermark,
+            ),
+        )
+        for name, enabled, score_fn, fails in model_gates:
+            if not enabled:
+                continue
             try:
-                from utils.modeling.hf_loaders import HFRewardPanel
+                from utils.modeling import hf_loaders
 
-                hf_s = HFRewardPanel(device=device).score(rgb_uint8, prompt=prompt)
-                scores["hf_reward"] = hf_s
-                if hf_s < th.min_hf_reward:
-                    failures.append("hf_reward")
-            except Exception:
-                pass
-
-        if th.max_nsfw < 1.0:
-            try:
-                from utils.modeling.hf_loaders import score_nsfw_probability
-
-                nsfw_p = score_nsfw_probability(rgb_uint8, device=device)
-                if nsfw_p is not None:
-                    scores["nsfw"] = float(nsfw_p)
-                    if nsfw_p > th.max_nsfw:
-                        failures.append("nsfw")
-            except Exception:
-                pass
-
-        if th.max_watermark < 1.0:
-            try:
-                from utils.modeling.hf_loaders import score_watermark_probability
-
-                wm_p = score_watermark_probability(rgb_uint8, device=device)
-                if wm_p is not None:
-                    scores["watermark"] = float(wm_p)
-                    if wm_p > th.max_watermark:
-                        failures.append("watermark")
-            except Exception:
-                pass
+                value = score_fn(hf_loaders)
+                cause = "no score: weights missing or inference failed"
+            except Exception as exc:
+                value, cause = None, f"{type(exc).__name__}: {exc}"
+            if value is None:
+                _LOG.warning("quality gate %r could not run (%s); counted as failed", name, cause)
+                failures.append(f"{name}_unavailable")
+                continue
+            scores[name] = float(value)
+            if fails(float(value)):
+                failures.append(name)
 
         return GateResult(passed=len(failures) == 0, scores=scores, failures=failures)
 
@@ -1189,7 +1198,8 @@ def score_image_vit(
         if use_adherence:
             return q, float(0.65 * q + 0.35 * a)
         return q, a
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("vit_quality score of %s failed (%s: %s); using neutral 0.5", image_path, type(exc).__name__, exc)
         return 0.5, 0.5
 
 
@@ -1311,7 +1321,9 @@ def mine_vit_preference_pairs(
 
 
 def _load_state(path: str | Path) -> dict[str, torch.Tensor]:
-    ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
+    from utils.modeling.checkpoints import load_checkpoint_file
+
+    ckpt = load_checkpoint_file(path)
     sd = ckpt.get("ema") or ckpt.get("model")
     if not isinstance(sd, dict):
         raise ValueError(f"No model/ema state in {path}")
@@ -1372,7 +1384,9 @@ def save_soup_checkpoint(
     tag: str = "model_soup",
 ) -> Path:
     """Write soup weights using metadata from ``template_path``."""
-    tpl = torch.load(str(template_path), map_location="cpu", weights_only=False)
+    from utils.modeling.checkpoints import load_checkpoint_file
+
+    tpl = load_checkpoint_file(template_path)
     tpl["model"] = averaged
     tpl["ema"] = averaged
     meta = tpl.get("meta") if isinstance(tpl.get("meta"), dict) else {}
@@ -1380,7 +1394,9 @@ def save_soup_checkpoint(
     tpl["meta"] = meta
     op = Path(out_path)
     op.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(tpl, op)
+    from utils.modeling.checkpoints import atomic_torch_save
+
+    atomic_torch_save(tpl, op)
     return op
 
 

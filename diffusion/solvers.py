@@ -537,18 +537,58 @@ def _enforce_strict_descending(idx: np.ndarray, num_train: int) -> np.ndarray:
     return np.array(out, dtype=np.int64)
 
 
+def _expand_strict_descending(unique: np.ndarray, target_len: int) -> np.ndarray:
+    """Insert indices into the largest gaps until ``unique`` has ``target_len`` strictly descending values."""
+    pts = [int(v) for v in unique]
+    while len(pts) < target_len:
+        best_gap = 0
+        best_i = -1
+        for i in range(len(pts) - 1):
+            gap = pts[i] - pts[i + 1]
+            if gap > best_gap:
+                best_gap = gap
+                best_i = i
+        if best_i < 0 or best_gap <= 1:
+            break
+        pts.insert(best_i + 1, pts[best_i] - best_gap // 2)
+    return np.asarray(pts, dtype=np.int64)
+
+
 def _resample_length_numpy(desc: np.ndarray, target_len: int, num_train: int) -> np.ndarray:
-    """Resample a descending index path to ``target_len > 0`` points."""
+    """Resample a descending index path to exactly ``target_len > 0`` strictly descending points.
+
+    Snapping and interpolation can collide. Dropping those collisions used to return a shorter
+    schedule than ``--steps`` (default AYS ``--steps 50`` became 49). Gaps are filled instead.
+    """
     d = _enforce_strict_descending(desc, num_train)
     if d.size == target_len:
         return d
+    if target_len == 1:
+        top = int(d[0]) if d.size else max(num_train - 1, 0)
+        return np.array([top], dtype=np.int64)
     if d.size > target_len:
         pos = np.round(np.linspace(0, d.size - 1, target_len)).astype(np.int64)
-        return _enforce_strict_descending(d[pos], num_train)
-    if d.size == 1:
-        return np.linspace(num_train - 1, 0, target_len, dtype=np.int64)
-    vals = np.interp(np.linspace(0.0, 1.0, target_len), np.linspace(0.0, 1.0, d.size), d.astype(np.float64))
-    return _enforce_strict_descending(np.round(vals).astype(np.int64), num_train)
+        d = _enforce_strict_descending(d[pos], num_train)
+    elif d.size < target_len:
+        if d.size == 0:
+            d = np.array([max(num_train - 1, 0), 0], dtype=np.int64)
+        elif d.size == 1:
+            d = np.linspace(int(d[0]), 0, min(target_len, int(d[0]) + 1), dtype=np.int64)
+        else:
+            vals = np.interp(np.linspace(0.0, 1.0, target_len), np.linspace(0.0, 1.0, d.size), d.astype(np.float64))
+            d = _enforce_strict_descending(np.round(vals).astype(np.int64), num_train)
+    if d.size < target_len:
+        d = _expand_strict_descending(d, target_len)
+    if d.size > target_len:
+        pos = np.round(np.linspace(0, d.size - 1, target_len)).astype(np.int64)
+        d = _enforce_strict_descending(d[pos], num_train)
+        if d.size < target_len:
+            d = _expand_strict_descending(d, target_len)
+    if d.size != target_len:
+        raise ValueError(
+            f"cannot build {target_len} strictly descending timesteps in [0, {num_train - 1}]; got {d.size}"
+        )
+    return d
 
 
 def _resample_length(desc: np.ndarray, target_len: int, num_train: int) -> np.ndarray:
@@ -561,7 +601,7 @@ def _resample_length(desc: np.ndarray, target_len: int, num_train: int) -> np.nd
         pass
     else:
         got = finalize_inference_timesteps_native(desc, target_len, num_train)
-        if got is not None:
+        if got is not None and int(np.asarray(got).size) == int(target_len):
             return got
     return _resample_length_numpy(desc, target_len, num_train)
 
@@ -591,8 +631,11 @@ def _nearest_indices(values: np.ndarray, targets: np.ndarray) -> np.ndarray:
 
 @register_timestep_schedule("ddim")
 def _schedule_ddim(num_train: int, num_infer: int, alpha_cumprod: np.ndarray) -> np.ndarray:
-    step = max(1, num_train // max(num_infer, 1))
-    return np.arange(0, num_train, step, dtype=np.int64)[::-1]
+    """Even spacing from ``T-1`` to ``0``. A stride of ``T // steps`` skipped the noisiest index."""
+    del alpha_cumprod
+    if num_infer <= 1:
+        return np.array([max(num_train - 1, 0)], dtype=np.int64)
+    return np.linspace(0, num_train - 1, num_infer, dtype=np.int64)[::-1]
 
 
 @register_timestep_schedule("euler")

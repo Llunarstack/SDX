@@ -23,21 +23,33 @@ fn usage() void {
     , .{});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+fn hashFile(io: std.Io, file: std.Io.File, hash: *u64, line_count: *u64, byte_count: *u64) !void {
+    var offset: u64 = 0;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = try file.readPositionalAll(io, &buf, offset);
+        if (n == 0) break;
+        byte_count.* += n;
+        hash.* = fnv1a64_update(hash.*, buf[0..n]);
+        for (buf[0..n]) |c| {
+            if (c == '\n') line_count.* += 1;
+        }
+        offset += n;
+        if (n < buf.len) break;
+    }
+}
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer args.deinit();
+    _ = args.next();
 
     var file_path: ?[]const u8 = null;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--file") and i + 1 < args.len) {
-            file_path = args[i + 1];
-            i += 1;
-        } else if (std.mem.eql(u8, args[i], "-h") or std.mem.eql(u8, args[i], "--help")) {
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--file")) {
+            file_path = args.next() orelse return error.MissingFile;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             usage();
             return;
         }
@@ -48,36 +60,15 @@ pub fn main() !void {
     var byte_count: u64 = 0;
 
     if (file_path) |p| {
-        var f = try std.fs.cwd().openFile(p, .{});
-        defer f.close();
-        var buf: [65536]u8 = undefined;
-        while (true) {
-            const n = try f.read(&buf);
-            if (n == 0) break;
-            byte_count += n;
-            hash = fnv1a64_update(hash, buf[0..n]);
-            // count newlines roughly within chunk
-            for (buf[0..n]) |c| {
-                if (c == '\n') line_count += 1;
-            }
-        }
+        const file = try std.Io.Dir.cwd().openFile(io, p, .{});
+        defer file.close(io);
+        try hashFile(io, file, &hash, &line_count, &byte_count);
     } else {
-        const stdin = std.io.getStdIn();
-        var br = std.io.bufferedReader(stdin.reader());
-        var r = br.reader();
-        var line_buf: [16 * 1024]u8 = undefined;
-        while (true) {
-            const slice = r.readUntilDelimiterOrEof(&line_buf, '\n') catch |e| {
-                std.debug.print("read error: {}\n", .{e});
-                return;
-            } orelse break;
-            line_count += 1;
-            hash = fnv1a64_update(hash, slice);
-            hash = fnv1a64_update(hash, "\n");
-            byte_count += slice.len + 1;
-        }
+        try hashFile(io, std.Io.File.stdin(), &hash, &line_count, &byte_count);
     }
 
-    const out = std.io.getStdOut().writer();
-    try out.print("fnv1a64={x} lines={d} bytes={d}\n", .{ hash, line_count, byte_count });
+    var out_buf: [256]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &out_buf);
+    try writer.interface.print("fnv1a64={x} lines={d} bytes={d}\n", .{ hash, line_count, byte_count });
+    try writer.interface.flush();
 }

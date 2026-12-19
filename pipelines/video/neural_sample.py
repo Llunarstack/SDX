@@ -3,6 +3,12 @@
 Orchestration (scene_graph / stitch) stays outside; this module is the engine for
 ``ProcessOptions.neural_engine=True`` segments.
 
+End to end, with one image VAE applied per frame as the video codec (:func:`load_video_vae`)::
+
+    python -m pipelines.video.neural_sample encode --video clip.mp4 --out latents/clip.pt --prompt "..."
+    python -m scripts.tools trainers video --latents-dir latents/ --out results/video_dit/best.pt --frame-noise 0.3
+    python -m pipelines.video.neural_sample --ckpt results/video_dit/best.pt --prompt "..." --out out.mp4
+
 Prompt/image understanding: structured text context + I2V latent/identity proxies
 (no more zero context).
 
@@ -11,8 +17,14 @@ Also holds what used to be: prompt_ground_graph, video_text_encode, video_image_
 
 from __future__ import annotations
 
+import argparse
 import functools
 import hashlib
+import importlib.util
+import json
+import sys
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,7 +37,7 @@ from diffusion.solvers import build_flow_s_grid
 from utils.safety.minor_guard import is_sexual, require_encodable, require_image_allowed
 
 from pipelines.video.scene import SegmentAssignment, VideoPlan
-from pipelines.video.video_io import save_frame_rgb
+from pipelines.video.video_io import extract_frames, ffmpeg_available, save_frame_rgb, write_video_from_frames
 
 # ==================================================================================================
 # neural_sample
@@ -120,6 +132,7 @@ def sample_video_latents(
     guidance_scale: float = 1.0,
     guidance_interval: tuple[float, float] = (0.0, 1.0),
     heun: bool = False,
+    context_latents: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Flow-matching denoise of ``(1, C, T, H, W)`` latents (no VAE decode).
 
@@ -135,6 +148,9 @@ def sample_video_latents(
       step for a much smaller discretization error, so fewer steps reach the same quality.
     * ``first_frame_latent``: I2V. The model sees it as a clean frame 0 (as in ``--i2v-prob`` training), and the
       sample's frame 0 is re-locked to it after every step, so the output starts exactly on the given image.
+    * ``context_latents``: continuation. ``(1, C, k, H, W)`` clean leading frames (``0 < k < frames``) that the
+      model sees at per-frame timestep 0 and that never move; needs a model trained with ``--frame-noise``.
+      :func:`extend_video_latents` chains windows of these into clips of any length.
     """
     grid = video_timestep_grid(steps, shift=shift, num_timesteps=num_timesteps)
     if min(frames, height, width) < 1:
@@ -162,21 +178,45 @@ def sample_video_latents(
             else:
                 first_frame_latent = first_frame_latent[:, :c]
         x[:, :, 0] = first_frame_latent
+    k = 0
+    if context_latents is not None:
+        if first_frame_latent is not None:
+            raise ValueError("Pass first_frame_latent or context_latents, not both")
+        if context_latents.ndim != 5 or context_latents.shape[0] != 1:
+            raise ValueError("Expected context_latents with shape (1, C, k, H, W)")
+        k = int(context_latents.shape[2])
+        if (
+            tuple(context_latents.shape[1:2]) + tuple(context_latents.shape[3:]) != (c, height, width)
+            or not 0 < k < frames
+        ):
+            raise ValueError(f"Expected context_latents (1, {c}, k, {height}, {width}) with 0 < k < {frames}")
+        x[:, :, :k] = context_latents.to(x)
 
     kwargs: dict[str, Any] = {"first_frame_latent": first_frame_latent}
     if hasattr(model, "id_bank") and identity is not None:
         kwargs["identity"] = identity.to(device)
     denom = max(int(num_timesteps) - 1, 1)
     lo, hi = (float(v) for v in guidance_interval)
-    use_cfg = context is not None and float(guidance_scale) != 1.0
+    # Conditional and unconditional (zero) context rows, batched once for every guided step.
+    cfg_ctx = None
+    if context is not None and float(guidance_scale) != 1.0:
+        cfg_ctx = torch.cat([context, torch.zeros_like(context)])
+
+    def timesteps(rows: int, t_idx: int) -> torch.Tensor:
+        t = torch.full((rows, frames) if k else (rows,), t_idx, device=device, dtype=torch.long)
+        if k:
+            t[:, :k] = 0  # given frames are clean
+        return t
 
     def velocity(x_s: torch.Tensor, t_idx: int) -> torch.Tensor:
-        if use_cfg and lo <= t_idx / denom <= hi:
-            t = torch.full((2,), t_idx, device=device, dtype=torch.long)
-            both = model(torch.cat([x_s, x_s]), t, context=torch.cat([context, torch.zeros_like(context)]), **kwargs)
+        if cfg_ctx is not None and lo <= t_idx / denom <= hi:
+            both = model(torch.cat([x_s, x_s]), timesteps(2, t_idx), context=cfg_ctx, **kwargs)
             cond, uncond = both.float().chunk(2)
-            return uncond + float(guidance_scale) * (cond - uncond)
-        return model(x_s, torch.full((1,), t_idx, device=device, dtype=torch.long), context=context, **kwargs).float()
+            v = uncond + float(guidance_scale) * (cond - uncond)
+        else:
+            v = model(x_s, timesteps(1, t_idx), context=context, **kwargs).float()
+        v[:, :, :k] = 0.0  # given frames stay exactly as they are, through Heun's corrector too
+        return v
 
     for i0, i1 in zip(grid[:-1], grid[1:], strict=True):
         ds = (i1 - i0) / denom
@@ -190,6 +230,121 @@ def sample_video_latents(
     return x
 
 
+def extend_video_latents(
+    model: torch.nn.Module,
+    latents: torch.Tensor,
+    new_frames: int,
+    *,
+    window: int = 8,
+    context_frames: int = 4,
+    seed: int = 0,
+    **sample_kw: Any,
+) -> torch.Tensor:
+    """Append ``new_frames`` frames to ``latents`` ``(1, C, T, H, W)`` one window at a time.
+
+    Each window holds the last ``context_frames`` frames as clean context and samples the other
+    ``window - context_frames`` (:func:`sample_video_latents` with ``context_latents``; ``sample_kw`` goes there).
+    The model only ever sees ``window`` frames, so the clip can grow past the training length. Needs a model trained
+    with ``trainers video --frame-noise``.
+    """
+    if latents.ndim != 5 or latents.shape[0] != 1:
+        raise ValueError("Expected latents with shape (1, C, T, H, W)")
+    if not 0 < context_frames < window or latents.shape[2] < context_frames or new_frames < 0:
+        raise ValueError(
+            f"Need 0 < context_frames < window and at least context_frames ({context_frames}) frames of latents"
+        )
+    target = latents.shape[2] + int(new_frames)
+    out = latents
+    while out.shape[2] < target:
+        clip = sample_video_latents(
+            model,
+            frames=window,
+            height=latents.shape[3],
+            width=latents.shape[4],
+            context_latents=out[:, :, -context_frames:],
+            seed=int(seed) + out.shape[2],
+            device=latents.device,
+            **sample_kw,
+        )
+        out = torch.cat([out, clip[:, :, context_frames:].to(out)], dim=2)
+    return out[:, :, :target]
+
+
+# ==================================================================================================
+# Video codec: an image VAE applied frame by frame, as ``trainers precompute-latents`` encodes images. The
+# ``encode`` command writes ``trainers video --latents-dir`` clips with it; sampling decodes with the same VAE.
+# ==================================================================================================
+
+DEFAULT_VIDEO_VAE = "stabilityai/sd-vae-ft-mse"
+"""A 4-channel KL VAE. VideoDiT presets take 4 latent channels (``trainers video`` has no channel option), which
+rules out SDX's 16-channel image default ``REPA-E/e2e-flux-vae``."""
+
+# ponytail: a fixed number of frames per VAE call bounds decoder activation memory; make it a flag if speed matters.
+_CODEC_CHUNK = 4
+
+# The codec functions take any module with diffusers ``AutoencoderKL``'s interface (``config.block_out_channels``
+# / ``scaling_factor`` / ``latent_channels``, ``encode(x).latent_dist.mode()``, ``decode(z).sample``), hence ``Any``.
+
+
+def load_video_vae(
+    model_id: str = DEFAULT_VIDEO_VAE, *, subfolder: str = "", device: str | torch.device = "cpu"
+) -> torch.nn.Module:
+    """The frozen KL VAE ``model_id`` (diffusers ``AutoencoderKL``; a ``shift_factor`` is applied inside), loaded
+    the way image training loads it. Raises ImportError without diffusers, and ``from_pretrained``'s error for an
+    id or folder it cannot find."""
+    from utils.modeling.encoders import load_autoencoder
+
+    return load_autoencoder("kl", model_id, subfolder=subfolder, device=device)
+
+
+def vae_downscale(vae: Any) -> int:
+    """Pixels per latent cell along each axis: every encoder block after the first halves the resolution."""
+    return 2 ** (len(vae.config.block_out_channels) - 1)
+
+
+@torch.inference_mode()
+def encode_video_frames(vae: Any, frames: torch.Tensor) -> torch.Tensor:
+    """``(T, 3, H, W)`` frames in ``[-1, 1]`` to ``(C, T, H / f, W / f)`` latents times the VAE's ``scaling_factor``:
+    the clip format ``trainers video --latents-dir`` reads. The posterior mean, so a frame always encodes the same."""
+    from utils.modeling.encoders import latent_spec
+
+    if frames.ndim != 4 or frames.shape[1] != 3:
+        raise ValueError(f"Expected frames (T, 3, H, W), got {tuple(frames.shape)}")
+    ref = next(vae.parameters())
+    scale = latent_spec(vae).scale
+    z = [vae.encode(chunk.to(ref)).latent_dist.mode() * scale for chunk in frames.split(_CODEC_CHUNK)]
+    return torch.cat(z).float().transpose(0, 1).contiguous()
+
+
+@torch.inference_mode()
+def decode_video_latents(vae: Any, latents: torch.Tensor) -> np.ndarray:
+    """``(1, C, T, h, w)`` or ``(C, T, h, w)`` latents to ``(T, H, W, 3)`` uint8 frames, the inverse of
+    :func:`encode_video_frames`. Raises unless ``C`` is the VAE's latent channel count."""
+    from utils.modeling.encoders import latent_spec
+
+    z = latents[0] if latents.ndim == 5 else latents
+    spec = latent_spec(vae)
+    if z.ndim != 4 or z.shape[0] != spec.channels:
+        raise ValueError(f"Expected ({spec.channels}, T, h, w) latents for this VAE, got {tuple(latents.shape)}")
+    ref = next(vae.parameters())
+    out = []
+    for chunk in z.transpose(0, 1).split(_CODEC_CHUNK):  # (t, C, h, w)
+        rgb = vae.decode(chunk.to(ref) / spec.scale).sample.float()
+        out.append((rgb * 127.5 + 127.5).clamp(0, 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu())
+    return torch.cat(out).numpy()
+
+
+def _load_frames(paths: Sequence[str | Path], width: int, height: int) -> torch.Tensor:
+    """Images center-cropped to the ``width:height`` aspect and resized: ``(T, 3, height, width)`` in ``[-1, 1]``."""
+    from PIL import Image, ImageOps
+
+    rgb = []
+    for p in paths:
+        with Image.open(p) as im:
+            rgb.append(np.asarray(ImageOps.fit(im.convert("RGB"), (width, height), Image.Resampling.BICUBIC)))
+    return torch.from_numpy(np.stack(rgb)).permute(0, 3, 1, 2).float() / 127.5 - 1.0
+
+
 def latents_to_frames_placeholder(
     latents: torch.Tensor,
     out_dir: str | Path,
@@ -199,7 +354,8 @@ def latents_to_frames_placeholder(
     anchor_rgb: np.ndarray | None = None,
 ) -> list[Path]:
     """
-    Decode-less preview: map latent channels to RGB tiles for API smoke tests.
+    Debug preview, NOT a decoder: grey maps of the latent channel mean, for wiring smoke tests without VAE weights.
+    Real frames come from :func:`decode_video_latents` with the VAE the training clips were encoded with.
 
     When ``anchor_rgb`` is set (I2V), frame 0 is the real image and later frames
     blend latent motion onto it so identity is visibly locked.
@@ -213,14 +369,16 @@ def latents_to_frames_placeholder(
     paths: list[Path] = []
     anchor = None
     if anchor_rgb is not None:
-        anchor = np.asarray(Image.fromarray(anchor_rgb.astype(np.uint8)).resize((width, height), Image.BILINEAR))
+        anchor = np.asarray(
+            Image.fromarray(anchor_rgb.astype(np.uint8)).resize((width, height), Image.Resampling.BILINEAR)
+        )
     for i in range(t):
         plane = z[:3, i].mean(dim=0).numpy() if z.shape[0] >= 3 else z[0, i].numpy()
         plane = plane - plane.min()
         plane = plane / (plane.max() + 1e-6)
         motion = (np.stack([plane, plane, plane], axis=-1) * 255).astype(np.float32)
         motion_img = np.asarray(
-            Image.fromarray(motion.astype(np.uint8)).resize((width, height), Image.BILINEAR)
+            Image.fromarray(motion.astype(np.uint8)).resize((width, height), Image.Resampling.BILINEAR)
         ).astype(np.float32)
         if anchor is not None:
             # Frame 0 = pure anchor; later frames = soft latent residual on identity
@@ -246,9 +404,14 @@ def run_neural_segment(
     steps: int = 12,
     device: str = "cpu",
     permanent: bool = True,
+    vae: torch.nn.Module | None = None,
 ) -> tuple[list[Path], dict[str, Any]]:
     """
     Generate a segment with VideoDiT / PermanentVideoDiT.
+
+    ``vae`` (:func:`load_video_vae`: the VAE the checkpoint's training clips were encoded with) encodes the start
+    image and decodes the frames. Without it the frames are :func:`latents_to_frames_placeholder` previews, a wiring
+    smoke test rather than video, and ``meta["decoder"]`` says ``latent_preview``.
 
     Returns frame paths + metadata. Raises on hard failures so the caller can
     fall back to retrieve→edit.
@@ -258,9 +421,10 @@ def run_neural_segment(
     neural_dir = wd / "neural"
     neural_dir.mkdir(parents=True, exist_ok=True)
 
-    # Latent spatial size (assume /8 VAE); clamp for smoke without VAE.
-    lh = max(8, (height // 8) // 2 * 2)
-    lw = max(8, (width // 8) // 2 * 2)
+    # Latent spatial size (the VAE's downscale, /8 for the preview); clamp for smoke runs.
+    f = vae_downscale(vae) if vae is not None else 8
+    lh = max(8, (height // f) // 2 * 2)
+    lw = max(8, (width // f) // 2 * 2)
     # Cap temporal length for untrained smoke
     t_lat = max(4, min(16, target_frames // 2))
 
@@ -298,12 +462,10 @@ def run_neural_segment(
     identity = None
     anchor_rgb = None
     if assignment.start_image and Path(assignment.start_image).is_file():
-        first = image_to_latent_proxy(
-            assignment.start_image,
-            height=lh,
-            width=lw,
-            device=device,
-        )
+        if vae is not None:
+            first = encode_video_frames(vae, _load_frames([assignment.start_image], lw * f, lh * f))[:, 0][None]
+        else:
+            first = image_to_latent_proxy(assignment.start_image, height=lh, width=lw, device=device)
         if permanent:
             identity = image_to_identity_tokens(
                 assignment.start_image,
@@ -329,13 +491,18 @@ def run_neural_segment(
         seed=42 + int(assignment.shot.index),
         device=device,
     )
-    frames = latents_to_frames_placeholder(
-        latents,
-        neural_dir,
-        width=width,
-        height=height,
-        anchor_rgb=anchor_rgb,
-    )
+    if vae is not None:
+        from PIL import Image
+
+        rgbs = decode_video_latents(vae, latents)
+        require_image_allowed(rgbs, sexual=is_sexual(prompt))
+        frames = []
+        for i, rgb in enumerate(rgbs):
+            fp = neural_dir / f"neural_{i:04d}.png"
+            save_frame_rgb(fp, np.asarray(Image.fromarray(rgb).resize((width, height), Image.Resampling.BICUBIC)))
+            frames.append(fp)
+    else:
+        frames = latents_to_frames_placeholder(latents, neural_dir, width=width, height=height, anchor_rgb=anchor_rgb)
     # Resample to target_frames by holding last
     if len(frames) < target_frames:
         frames = list(frames) + [frames[-1]] * (target_frames - len(frames))
@@ -358,7 +525,7 @@ def run_neural_segment(
         "ground_entities": len(graph.entities),
         "engine": "permanent_video_dit" if permanent else "video_dit",
         "weights": "checkpoint" if ckpt else "random_init",
-        "decoder": "latent_preview",
+        "decoder": "vae" if vae is not None else "latent_preview",
     }
     return frames, meta
 
@@ -818,7 +985,7 @@ def image_to_latent_proxy(
     p = Path(path)
     if not p.is_file():
         return torch.zeros(1, channels, height, width, device=device)
-    im = Image.open(p).convert("RGB").resize((width, height), Image.BILINEAR)
+    im = Image.open(p).convert("RGB").resize((width, height), Image.Resampling.BILINEAR)
     arr = np.asarray(im, dtype=np.float32) / 255.0  # H,W,3
     t = torch.from_numpy(arr).permute(2, 0, 1)  # 3,H,W
     if channels >= 4:
@@ -847,7 +1014,7 @@ def image_to_identity_tokens(
         return torch.zeros(1, num_tokens, dim, device=device)
     from PIL import Image
 
-    im = Image.open(p).convert("RGB").resize((32, 32), Image.BILINEAR)
+    im = Image.open(p).convert("RGB").resize((32, 32), Image.Resampling.BILINEAR)
     arr = np.asarray(im, dtype=np.float32) / 255.0
     tokens = []
     grid = int(max(1, num_tokens**0.5))
@@ -1006,3 +1173,208 @@ def foundation_sample_hint(prefer: str = "default") -> dict[str, Any]:
     """Metadata for VIDEOMAX / neural_sample logs (no Diffusers load here)."""
     f = resolve_video_foundation(prefer)
     return {"foundation": f.name, "path_or_id": f.path_or_id, "role": f.role, "notes": f.notes}
+
+
+# ==================================================================================================
+# CLI: ``python -m pipelines.video.neural_sample [encode] ...``
+# ==================================================================================================
+
+_PROG = "python -m pipelines.video.neural_sample"
+
+
+def _load_clip_latents(path: str | Path) -> torch.Tensor:
+    """A latent clip file, ``(C, T, H, W)`` as ``trainers video`` reads them or ``(1, C, T, H, W)``, returned as
+    ``(1, C, T, H, W)``; anything else raises naming the file."""
+    clip = torch.load(path, map_location="cpu", weights_only=True)
+    ok = isinstance(clip, torch.Tensor) and clip.is_floating_point() and clip.ndim in (4, 5)
+    if not ok or (clip.ndim == 5 and clip.shape[0] != 1):
+        got = tuple(clip.shape) if isinstance(clip, torch.Tensor) else type(clip).__name__
+        raise ValueError(f"{path}: expected a (C, T, H, W) latent clip, got {got}")
+    if not torch.isfinite(clip).all():
+        raise ValueError(f"{path}: non-finite latents")
+    return (clip if clip.ndim == 5 else clip[None]).float()
+
+
+def _sample_main(argv: list[str]) -> int:
+    """Sample a clip from a ``trainers video`` checkpoint (its EMA weights) and decode it with the VAE its training
+    clips were encoded with. Writes PNG frames and ``latents.pt`` (a ``(C, T, H, W)`` clip that
+    ``--context-latents`` continues), plus an mp4 when ffmpeg or OpenCV can encode one."""
+    p = argparse.ArgumentParser(prog=_PROG, description=_sample_main.__doc__)
+    p.add_argument("--ckpt", required=True, help="trainers video checkpoint")
+    p.add_argument("--out", required=True, help="out.mp4 (frames go to out/) or a directory (adds video.mp4)")
+    p.add_argument("--vae", default=DEFAULT_VIDEO_VAE, help="The VAE in the latents dir's latent_spec.json")
+    p.add_argument("--vae-subfolder", default="")
+    p.add_argument("--prompt", default="", help="Text context (as encode writes it); empty = unconditional")
+    p.add_argument("--frames", type=int, default=8, help="Frames per window: the trainer's --frames")
+    p.add_argument("--height", type=int, default=256, help="Pixels; a --context-latents clip sets its own size")
+    p.add_argument("--width", type=int, default=256)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--steps", type=int, default=12)
+    p.add_argument("--cfg", type=float, default=1.0, help="Classifier-free guidance scale (needs --prompt)")
+    p.add_argument("--shift", type=float, default=3.0, help="Flow-time shift: the trainer's --shift")
+    p.add_argument("--solver", choices=("euler", "heun"), default="euler")
+    p.add_argument("--first-frame", default=None, help="Image the clip starts on (image-to-video)")
+    p.add_argument(
+        "--context-latents", default=None, help="(C, T, H, W) latent clip to continue; needs --extend-frames"
+    )
+    p.add_argument("--extend-frames", type=int, default=0, help="Append this many frames, one window at a time")
+    p.add_argument("--context-frames", type=int, default=None, help="Given frames per extension window (--frames // 2)")
+    p.add_argument("--fps", type=float, default=8.0)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = p.parse_args(argv)
+    k = args.frames // 2 if args.context_frames is None else args.context_frames
+    if args.first_frame and args.context_latents:
+        p.error("--first-frame and --context-latents are exclusive")
+    if args.context_latents and args.extend_frames < 1:
+        p.error("--context-latents needs --extend-frames N > 0 (how many frames to add)")
+    if args.frames < 1 or args.extend_frames < 0 or not args.fps > 0:
+        p.error("--frames and --fps must be positive and --extend-frames nonnegative")
+    if (args.extend_frames or args.context_latents) and not 0 < k < args.frames:
+        p.error("--context-frames must be between 1 and --frames - 1")
+    for name in ("first_frame", "context_latents"):
+        if getattr(args, name) and not Path(getattr(args, name)).is_file():
+            p.error(f"--{name.replace('_', '-')} not found: {getattr(args, name)}")
+    prompt = args.prompt.strip()
+    if args.cfg != 1.0 and not prompt:
+        p.error("--cfg needs --prompt (guidance contrasts it with the unconditional context)")
+    sexual = is_sexual(prompt)
+    if args.first_frame:
+        require_image_allowed(args.first_frame, sexual=sexual, conditioning=True)
+
+    device = torch.device(args.device)
+    model = load_video_dit(args.ckpt, device=device)
+    vae = load_video_vae(args.vae, subfolder=args.vae_subfolder, device=device)
+    from utils.modeling.encoders import latent_spec
+
+    channels, model_channels = latent_spec(vae).channels, int(getattr(model, "in_channels", 4))
+    if channels != model_channels:
+        raise ValueError(f"{args.vae} makes {channels}-channel latents; this checkpoint takes {model_channels}")
+    f = vae_downscale(vae)
+    ctx_proj = getattr(model, "context_proj", None)
+    context = None
+    if ctx_proj is not None:
+        dim = int(ctx_proj.in_features)
+        # No prompt is the trainer's unconditional input, a zero context (what a missing .ctx.pt trains).
+        if prompt:
+            context = encode_prompt_context(prompt, context_dim=dim, device=device)
+        else:
+            context = torch.zeros(1, dim, device=device)
+    kw: dict[str, Any] = {
+        "steps": args.steps,
+        "context": context,
+        "guidance_scale": args.cfg,
+        "shift": args.shift,
+        "heun": args.solver == "heun",
+    }
+    if args.context_latents:
+        clip = _load_clip_latents(args.context_latents).to(device)
+        if sexual:  # the clip conditions the output the way a first frame does
+            require_image_allowed(decode_video_latents(vae, clip), sexual=True, conditioning=True)
+        k = min(k, clip.shape[2])
+        latents = extend_video_latents(
+            model, clip, args.extend_frames, window=args.frames, context_frames=k, seed=args.seed, **kw
+        )
+    else:
+        cell = f * int(getattr(model, "patch_size", 2))
+        if args.height % cell or args.width % cell or min(args.height, args.width) < cell:
+            p.error(f"--height and --width must be positive multiples of {cell} (VAE downscale x patch size)")
+        first = None
+        if args.first_frame:
+            first = encode_video_frames(vae, _load_frames([args.first_frame], args.width, args.height))[:, 0][None]
+        latents = sample_video_latents(
+            model,
+            frames=args.frames,
+            height=args.height // f,
+            width=args.width // f,
+            first_frame_latent=first,
+            seed=args.seed,
+            device=device,
+            **kw,
+        )
+        if args.extend_frames:
+            latents = extend_video_latents(
+                model, latents, args.extend_frames, window=args.frames, context_frames=k, seed=args.seed, **kw
+            )
+
+    frames = decode_video_latents(vae, latents)
+    require_image_allowed(frames, sexual=sexual)
+    out = Path(args.out)
+    to_mp4 = out.suffix.lower() == ".mp4"
+    frame_dir = out.with_suffix("") if to_mp4 else out
+    paths: list[str | Path] = []
+    for i, rgb in enumerate(frames):
+        paths.append(frame_dir / f"frame_{i:04d}.png")
+        save_frame_rgb(paths[-1], rgb)
+    torch.save(latents[0].cpu(), frame_dir / "latents.pt")
+    mp4 = out if to_mp4 else frame_dir / "video.mp4"
+    if to_mp4 or ffmpeg_available() or importlib.util.find_spec("cv2") is not None:
+        write_video_from_frames(paths, mp4, fps=args.fps)  # an explicit .mp4 without an encoder raises here
+    else:
+        mp4 = None
+    size = f"{frames.shape[2]}x{frames.shape[1]}"
+    print(f"Wrote {len(paths)} frames ({size}) and latents.pt to {frame_dir}" + (f", video {mp4}" if mp4 else ""))
+    return 0
+
+
+def _encode_main(argv: list[str]) -> int:
+    """Encode a video into a ``(C, T, H, W)`` latent clip for ``trainers video --latents-dir``, with the caption's
+    ``<stem>.ctx.pt`` context and the folder's ``latent_spec.json`` (the VAE to sample with). One folder holds one
+    latent space: a different VAE than its ``latent_spec.json`` records is refused."""
+    p = argparse.ArgumentParser(prog=f"{_PROG} encode", description=_encode_main.__doc__)
+    p.add_argument("--video", required=True)
+    p.add_argument("--out", required=True, help="Clip file (.pt) in the latents dir you will train on")
+    p.add_argument("--prompt", default="", help="Caption, saved as <stem>.ctx.pt")
+    p.add_argument("--context-dim", type=int, default=768, help="The trainer's --context-dim")
+    p.add_argument("--vae", default=DEFAULT_VIDEO_VAE)
+    p.add_argument("--vae-subfolder", default="")
+    p.add_argument("--height", type=int, default=256)
+    p.add_argument("--width", type=int, default=256)
+    p.add_argument("--max-frames", type=int, default=None)
+    p.add_argument("--fps", type=float, default=None, help="Resample to this frame rate first")
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = p.parse_args(argv)
+    out = Path(args.out)
+    if out.suffix != ".pt" or out.name.endswith(".ctx.pt"):
+        p.error("--out must be a .pt file (and not .ctx.pt, the trainer's context files)")
+    if not Path(args.video).is_file():
+        p.error(f"--video not found: {args.video}")
+    prompt = args.prompt.strip()
+    # The text guard runs before any video is read.
+    context = encode_prompt_context(prompt, context_dim=args.context_dim)[0] if prompt else None
+    vae = load_video_vae(args.vae, subfolder=args.vae_subfolder, device=args.device)
+    f = vae_downscale(vae)
+    if args.height % f or args.width % f or min(args.height, args.width) < f:
+        p.error(f"--height and --width must be positive multiples of the VAE downscale {f}")
+    from utils.modeling.encoders import latent_spec
+
+    s = latent_spec(vae)
+    spec = {"vae": args.vae, "subfolder": args.vae_subfolder, "autoencoder_type": "kl"}
+    spec.update(channels=s.channels, scale=s.scale, shift=s.shift)  # what precompute-latents records
+    spec_path = out.parent / "latent_spec.json"
+    if spec_path.is_file() and json.loads(spec_path.read_text(encoding="utf-8")) != spec:
+        raise ValueError(f"{spec_path} records another latent space than {spec}; use one VAE per latents dir")
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = extract_frames(args.video, tmp, max_frames=args.max_frames, fps=args.fps)
+        if not paths:
+            raise ValueError(f"{args.video}: no frames decoded")
+        require_image_allowed(paths, sexual=is_sexual(prompt), conditioning=True)
+        latents = encode_video_frames(vae, _load_frames(paths, args.width, args.height))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(latents.cpu(), out)
+    if context is not None:
+        torch.save(context.cpu(), out.with_name(out.stem + ".ctx.pt"))
+    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    print(f"Wrote {out} {tuple(latents.shape)}" + (" and its .ctx.pt" if context is not None else ""))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``encode ...`` turns a video into a training clip; anything else samples. ``--help`` on each lists options."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["encode"]:
+        return _encode_main(argv[1:])
+    return _sample_main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

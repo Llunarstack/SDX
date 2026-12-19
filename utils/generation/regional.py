@@ -69,6 +69,30 @@ def _resolve_sketch_path(region: Any, source_dir: Path | None) -> Path | None:
     return p if p.is_file() else None
 
 
+def _record_region_overlap(regions: Sequence[Any]) -> float:
+    """Pairwise box overlap in normalized coordinates. Uses Shapely when installed."""
+    boxes = []
+    for region in regions:
+        boxes.append((float(region.x1), float(region.y1), float(region.x2), float(region.y2)))
+    if len(boxes) < 2:
+        return 0.0
+    try:
+        from shapely.geometry import box
+
+        polys = [box(*b) for b in boxes]
+        overlap = 0.0
+        for i, left in enumerate(polys):
+            for right in polys[i + 1 :]:
+                overlap += float(left.intersection(right).area)
+        return overlap
+    except ImportError:
+        overlap = 0.0
+        for i, (ax0, ay0, ax1, ay1) in enumerate(boxes):
+            for bx0, by0, bx1, by1 in boxes[i + 1 :]:
+                overlap += max(0.0, min(ax1, bx1) - max(ax0, bx0)) * max(0.0, min(ay1, by1) - max(ay0, by0))
+        return overlap
+
+
 def _box_pixel_bounds(region: Any, height: int, width: int) -> tuple[int, int, int, int]:
     y0 = int(region.y1 * height)
     y1 = max(y0 + 1, int(region.y2 * height))
@@ -506,6 +530,7 @@ def build_latent_region_masks(
     ordered = sorted(spec.regions, key=lambda r: r.priority, reverse=True)
     masks: list[torch.Tensor] = []
     occupied = torch.zeros(1, 1, latent_h, latent_w, device=device, dtype=dtype)
+    _record_region_overlap(ordered)
 
     for region in ordered:
         raw = _box_mask_tensor(region, latent_h, latent_w, device=device, dtype=dtype)
@@ -691,33 +716,51 @@ def regional_cfg_forward(
     global_emb = model_kwargs_cond.get("encoder_hidden_states")
     if global_emb is None:
         raise ValueError("regional_cfg_forward requires encoder_hidden_states in model_kwargs_cond")
-    hit = plan.cache.get("emb")
-    if hit is not None and hit[0] is global_emb:
-        stacked_emb = hit[1]
-    else:
-        stacked_emb = torch.cat([global_emb[:1], plan.region_cond_embs], dim=0)
-        plan.cache["emb"] = (global_emb, stacked_emb)
-    n_batch = R + 1
-    x_n = x[:1].expand(n_batch, -1, -1, -1)
-    t_n = t_batch[:1].expand(n_batch)
-    mk_n = expand_model_kwargs_batch(model_kwargs_cond, n_batch)
-    mk_n["encoder_hidden_states"] = stacked_emb
+    g_batch = int(global_emb.shape[0])
+    if g_batch not in (1, B):
+        raise ValueError(f"regional CFG global embedding batch {g_batch} != latent batch {B}")
 
-    outs = _model_out(x_n, mk_n, t_in=t_n)
-    out_global = outs[0:1].expand(B, -1, -1, -1)
-    out_regions = outs[1:]
-
-    guided_global = combine_guided_prediction(out_global, out_uncond, x, **stack_kw)
+    def _slice_kwargs(kwargs: dict[str, Any], index: int) -> dict[str, Any]:
+        sliced: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if isinstance(value, torch.Tensor) and value.shape[0] == B:
+                sliced[key] = value[index : index + 1]
+            else:
+                sliced[key] = value
+        return sliced
 
     inj = plan.inject
-    if inj.mask_inject_steps > 0 and int(sample_step) >= int(inj.mask_inject_steps):
-        return guided_global
+    bg, masks = (None, None)
+    if not (inj.mask_inject_steps > 0 and int(sample_step) >= int(inj.mask_inject_steps)):
+        bg, masks = _blend_masks(plan, H, W, x.dtype, device)
 
-    bg, masks = _blend_masks(plan, H, W, x.dtype, device)
-    result = guided_global * bg
-    for i, m in enumerate(masks):
-        out_r = out_regions[i : i + 1].expand(B, -1, -1, -1)
-        result = result + combine_guided_prediction(out_r, out_uncond, x, **stack_kw) * m
-
-    br = float(max(0.0, min(1.0, inj.base_ratio)))
-    return guided_global * br + result * (1.0 - br)
+    pieces: list[torch.Tensor] = []
+    n_batch = R + 1
+    for b in range(B):
+        g_emb = global_emb[b : b + 1] if g_batch == B else global_emb[:1]
+        hit = plan.cache.get("emb") if B == 1 else None
+        if hit is not None and hit[0] is global_emb:
+            stacked_emb = hit[1]
+        else:
+            stacked_emb = torch.cat([g_emb, plan.region_cond_embs], dim=0)
+            if B == 1:
+                plan.cache["emb"] = (global_emb, stacked_emb)
+        x_b = x[b : b + 1]
+        t_b = t_batch[b : b + 1] if int(t_batch.shape[0]) == B else t_batch[:1]
+        x_n = x_b.expand(n_batch, -1, -1, -1)
+        t_n = t_b.expand(n_batch)
+        mk_n = expand_model_kwargs_batch(_slice_kwargs(model_kwargs_cond, b), n_batch)
+        mk_n["encoder_hidden_states"] = stacked_emb
+        outs = _model_out(x_n, mk_n, t_in=t_n)
+        uncond_b = None if out_uncond is None else out_uncond[b : b + 1]
+        guided_global = combine_guided_prediction(outs[0:1], uncond_b, x_b, **stack_kw)
+        if masks is None:
+            pieces.append(guided_global)
+            continue
+        result = guided_global * bg
+        for i, m in enumerate(masks):
+            guided_r = combine_guided_prediction(outs[i + 1 : i + 2], uncond_b, x_b, **stack_kw)
+            result = result + guided_r * m
+        br = float(max(0.0, min(1.0, inj.base_ratio)))
+        pieces.append(guided_global * br + result * (1.0 - br))
+    return pieces[0] if B == 1 else torch.cat(pieces, dim=0)

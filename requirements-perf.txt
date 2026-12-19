@@ -1,7 +1,40 @@
-# Optional speedups (install on top of requirements.txt):
+# Optional speedups and IO helpers (install on top of requirements.txt):
 #   pip install -r requirements-perf.txt
 #
-# - orjson: used by utils.runtime for JSONL / manifest IO when callers use UTF-8 output
-#   (ensure_ascii=False) or for jsonutil.loads everywhere it is wired.
+# JSON / hash / digest: orjson, xxhash, blake3, polars, duckdb
+# Images / fonts / geometry: imagehash, fonttools, shapely
+# Audio: soundfile, librosa, pyloudnorm, mido, pretty_midi
+# Video: av, scenedetect
+# Arrays / storage: zarr, lmdb, zstandard, lz4, einops, opt-einsum, numba
+# GPU / deploy: nvidia-ml-py, onnxruntime, slangpy
+# Search / test: optuna, nevergrad, hypothesis, trimesh
 
 orjson>=3.9.0,<4
+imagehash>=4.3.0
+soundfile>=0.12.0
+polars>=1.0.0
+nvidia-ml-py>=12.0.0
+xxhash>=3.0.0
+blake3>=1.0.0
+duckdb>=1.0.0
+fonttools>=4.50.0
+shapely>=2.0.0
+librosa>=0.10.0
+pyloudnorm>=0.1.1
+mido>=1.3.0
+pretty_midi>=0.2.10
+av>=12.0.0
+scenedetect>=0.6.4
+zarr>=3.0.0
+lmdb>=1.4.0
+zstandard>=0.22.0
+lz4>=4.3.0
+einops>=0.8.0
+opt-einsum>=3.3.0
+numba>=0.60.0
+onnxruntime>=1.17.0
+slangpy>=0.20.0
+optuna>=3.6.0
+nevergrad>=1.0.0
+hypothesis>=6.100.0
+trimesh>=4.0.0

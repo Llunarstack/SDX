@@ -232,7 +232,9 @@ def read_num_ar_blocks_from_checkpoint(path: str | Path) -> int:
     if not p.is_file():
         return -1
     try:
-        ckpt = torch.load(p, map_location="cpu", weights_only=False)
+        from utils.modeling.checkpoints import load_checkpoint_file
+
+        ckpt = load_checkpoint_file(p)
     except Exception:
         return -1
     if not isinstance(ckpt, dict):

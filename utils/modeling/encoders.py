@@ -493,15 +493,10 @@ def catalog_for_mode(mode: str) -> tuple[str, ...]:
 def _slot_status(name: str) -> EncoderSlotStatus:
     hub_id, default_fn = _CATALOG_FALLBACK[name]
     resolved = resolve_model_path(name, hub_id)
-    local_path = Path(resolved)
-    is_local = local_path.is_absolute() and local_path.is_dir() and any(local_path.iterdir())
-    if not is_local:
-        local_path = model_dir() / name
-        is_local = local_path.is_dir() and any(local_path.iterdir())
-        if is_local:
-            resolved = str(local_path)
-    has_w = has_local_weights(Path(resolved)) if is_local else False
-    if not has_w and not is_local:
+    local_path = model_dir() / name
+    is_local = local_path.is_dir() and any(local_path.iterdir())
+    has_w = has_local_weights(local_path) if is_local else False
+    if not has_w:
         resolved = default_fn()
     return EncoderSlotStatus(name=name, resolved=resolved, local=is_local, has_weights=has_w)
 
@@ -562,16 +557,16 @@ def text_encoder_mode_label(mode: str) -> str:
 
 def checkpoint_text_stack(ckpt_path: str) -> tuple[StackMode, bool]:
     """``(text_encoder_mode, has_fusion_weights)`` of a DiT checkpoint; ``("t5", False)`` when unreadable."""
-    import torch
+    from utils.modeling.checkpoints import config_attr, load_checkpoint_file
 
     p = Path(str(ckpt_path).strip())
     try:
-        ckpt = torch.load(str(p), map_location="cpu", weights_only=False) if p.is_file() else None
+        ckpt = load_checkpoint_file(p) if p.is_file() else None
     except Exception:
         ckpt = None
     if not isinstance(ckpt, dict):
         return "t5", False
-    mode = str(getattr(ckpt.get("config"), "text_encoder_mode", "t5") or "t5").lower()
+    mode = str(config_attr(ckpt.get("config"), "text_encoder_mode", "t5") or "t5").lower()
     fusion = ckpt.get("text_encoder_fusion")
     return (mode if mode in ("triple", "penta") else "t5"), isinstance(fusion, dict) and bool(fusion)  # type: ignore[return-value]
 

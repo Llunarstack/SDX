@@ -7,8 +7,8 @@ import math
 import numpy as np
 import pytest
 import torch
-from models.audio_dit import AudioDiT_S, AudioDiT_tiny, audio_flow_loss, flow_sample, mr_stft_loss
-from pipelines.audio.audio_dit import generate_audio, load_audio_dit, sample_main, train_main
+from models.audio_dit import AudioDiT_S, AudioDiT_tiny, audio_flow_loss, flow_sample, given_frame_mask, mr_stft_loss
+from pipelines.audio.audio_dit import generate_audio, keep_frames, load_audio_dit, sample_main, train_main
 from scipy.io import wavfile
 from utils.modeling.audio_stft import STFTRepr, read_wav, write_wav
 
@@ -64,6 +64,11 @@ def test_wav_io_round_trip(tmp_path):
     assert back.shape == (2, 8000) and np.abs(back - x).max() < 1e-4
     up = read_wav(tmp_path / "a.wav", 24000, 1)  # resampled and downmixed
     assert up.shape == (1, 12000)
+    soundfile = pytest.importorskip("soundfile")
+    flac = tmp_path / "a.flac"
+    soundfile.write(str(flac), x.T, 16000)
+    flac_back = read_wav(flac, 16000, 2)
+    assert flac_back.shape == (2, 8000) and np.abs(flac_back - x).max() < 1e-4
 
 
 @pytest.mark.parametrize("frames", [1, 17, 40])
@@ -150,12 +155,12 @@ def test_cli_train_resume_sample_writes_wav(tmp_path):
     common = ["--model", "AudioDiT-tiny", "--batch", "2", "--clip-seconds", "0.25", "--device", "cpu"]
     assert trainers_main(["audio", "--data-dir", str(data), "--steps", "3", "--context-dim", "16",
                           "--spectral-weight", "0.1", "--out", str(ckpt), *common]) == 0  # fmt: skip
-    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    state = torch.load(ckpt, map_location="cpu", weights_only=True)
     assert state["step"] == 3 and state["repr"]["sample_rate"] == SR and state["context_dim"] == 16
     assert (
         train_main(["--resume", str(ckpt), "--data-dir", str(data), "--steps", "4", "--out", str(ckpt), *common]) == 0
     )
-    assert torch.load(ckpt, map_location="cpu", weights_only=False)["step"] == 4
+    assert torch.load(ckpt, map_location="cpu", weights_only=True)["step"] == 4
 
     out = tmp_path / "gen.wav"
     torch.save(torch.randn(16), tmp_path / "prompt.pt")
@@ -171,8 +176,99 @@ def test_synthetic_smoke_batch_without_data(tmp_path):
     assert train_main([*args, "--context-dim", "0", "--device", "cpu", "--out", str(ckpt)]) == 0
     model, rep, meta = load_audio_dit(ckpt)
     assert meta["context_dim"] is None and meta["num_refs"] == 0 and rep.channels == 2
+    assert isinstance(meta["args"], dict) and "frame_noise" in meta["args"]
     wav = generate_audio(model, rep, 0.3, steps=2)
     assert wav.shape == (2, int(0.3 * SR)) and float(wav.abs().max()) <= 0.95 + 1e-6
+
+
+def _active_tiny(**kw) -> torch.nn.Module:
+    torch.manual_seed(0)
+    m = AudioDiT_tiny(in_channels=2, freq_bins=33, **kw).eval()
+    for p in m.parameters():  # leave the zero-init identity so the conditioning paths matter
+        p.data.add_(0.05 * torch.randn_like(p))
+    return m
+
+
+def test_per_frame_time_equals_shared_and_flags_given_frames():
+    m = _active_tiny(context_dim=8)
+    x, t, ctx = torch.randn(2, 2, 33, 9), torch.tensor([100, 800]), torch.randn(2, 3, 8)
+    with torch.no_grad():
+        shared = m(x, t, context=ctx)
+        torch.testing.assert_close(m(x, t[:, None].expand(2, 9), context=ctx), shared)
+        given = t[:, None].expand(2, 9).clone()
+        given[:, :3] = 0
+        assert not torch.allclose(m(x, given, context=ctx), shared)
+    with pytest.raises(ValueError, match="t of shape"):
+        m(x, torch.zeros(2, 4, dtype=torch.long))
+
+
+def test_given_frame_mask_leaves_one_contiguous_hole():
+    torch.manual_seed(0)
+    mask = given_frame_mask(600, 10, 1.0)
+    hole = ~mask
+    assert ((hole.sum(1) >= 1) & (hole.sum(1) <= 9)).all()
+    assert (hole.int().diff(dim=1).abs().sum(1) <= 2).all()  # one run of free frames
+    ends, starts = hole[:, -1], hole[:, 0]
+    assert ends.float().mean() > 0.3 and starts.float().mean() > 0.3 and (~ends & ~starts).any()  # all three kinds
+    assert not given_frame_mask(8, 10, 0.0).any() and not given_frame_mask(8, 1, 1.0).any()
+
+
+def test_flow_sample_keeps_known_frames_exactly():
+    m = _active_tiny(context_dim=8)
+    seen = []
+    m.register_forward_pre_hook(lambda _m, args: seen.append(args[1].clone()))
+    shape = (1, 2, 33, 9)
+    known = torch.randn(shape)
+    mask = torch.zeros(9, dtype=torch.bool)
+    mask[:3] = mask[7:] = True  # infill frames 3..6
+    for solver, cfg in (("euler", 1.0), ("heun", 3.0)):
+        out = flow_sample(m, shape, context=torch.randn(1, 2, 8), steps=3, solver=solver, cfg_scale=cfg,
+                          known=known, known_mask=mask)  # fmt: skip
+        assert torch.equal(out[..., mask], known[..., mask]) and not torch.allclose(out[..., 3:7], known[..., 3:7])
+    assert all(t.shape[-1] == 9 and (t[:, mask] == 0).all() and (t[:, ~mask] > 0).all() for t in seen)
+    with pytest.raises(ValueError, match="go together"):
+        flow_sample(m, shape, steps=2, known=known)
+    with pytest.raises(ValueError, match="a frame free"):
+        flow_sample(m, shape, steps=2, known=known, known_mask=torch.ones(9, dtype=torch.bool))
+
+
+def test_frame_noise_loss_trains_only_free_frames():
+    m = _active_tiny()
+    rep = STFTRepr(SR, 64, 16, 1)
+    x0 = rep.encode(0.1 * torch.randn(2, 1, 16 * 160))  # longer than the 2048-point MR-STFT window
+    loss, logs = audio_flow_loss(m, x0, repr=rep, spectral_weight=0.5, frame_noise=1.0)
+    loss.backward()
+    assert math.isfinite(float(loss)) and logs["spectral"] >= 0.0
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in m.parameters())
+
+
+def test_keep_frames_frees_every_window_that_touches_new_audio():
+    rep = STFTRepr(SR, 64, 16, 1)
+    keep = torch.randn(1, 160)
+    known, mask = keep_frames(rep, keep, 320, regen=(48 / SR, 80 / SR))  # regenerate samples 48..79, extend past 160
+    centers = torch.arange(rep.num_frames(320)) * 16
+    lo, hi = (centers - 32).clamp(0, 320), (centers + 32).clamp(0, 320)
+    clean = ((hi <= 48) | (lo >= 80)) & (hi <= 160)
+    assert torch.equal(mask, clean) and mask[:2].all() and not mask[-1]
+    assert known.shape == (1, 2, rep.freq_bins, rep.num_frames(320))
+
+
+def test_cli_infill_keeps_the_audio_outside_the_hole(tmp_path):
+    ckpt = tmp_path / "f.pt"
+    args = ["--model", "AudioDiT-tiny", "--steps", "2", "--batch", "2", "--clip-seconds", "0.2", "--context-dim", "0"]
+    assert train_main([*args, "--frame-noise", "1.0", "--device", "cpu", "--out", str(ckpt)]) == 0
+    t = np.arange(int(0.5 * SR)) / SR
+    src = tmp_path / "in.wav"
+    write_wav(src, (0.3 * np.sin(2 * np.pi * 330 * t))[None], SR)
+    out = tmp_path / "out.wav"
+    assert sample_main(["--ckpt", str(ckpt), "--out", str(out), "--seconds", "0.5", "--steps", "2", "--keep-wav",
+                        str(src), "--regen", "0.2:0.3", "--device", "cpu"]) == 0  # fmt: skip
+    a, b = read_wav(src, SR, 1)[0], read_wav(out, SR, 1)[0]
+    head = slice(0, int(0.2 * SR) - 1024)  # windows that touch the hole are regenerated too
+    gain = float(np.dot(a[head], b[head]) / np.dot(a[head], a[head]))  # the peak ceiling may scale the whole clip
+    assert 0.0 < gain <= 1.0 + 1e-3 and np.abs(b[head] - gain * a[head]).max() < 2e-3
+    with pytest.raises(SystemExit):
+        sample_main(["--ckpt", str(ckpt), "--out", str(out), "--regen", "0.3:0.2", "--keep-wav", str(src)])
 
 
 def test_overfit_single_tone_recovers_pitch(tmp_path):

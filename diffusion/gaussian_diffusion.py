@@ -222,6 +222,40 @@ def offset_noise(noise: torch.Tensor, noise_offset: float) -> torch.Tensor:
     return noise + float(noise_offset) * torch.randn(shape, device=noise.device, dtype=noise.dtype)
 
 
+def variation_noise(noise: torch.Tensor, seed: int, strength: float) -> torch.Tensor:
+    """Variation seed (A1111 "subseed"): slerp each image's starting noise toward a second seed's noise.
+
+    Image ``i`` of ``noise`` moves toward ``N(0, I)`` drawn from a CPU generator seeded ``seed + i``, so the
+    variation noise is the same on every device and batch size (it is not the noise ``--seed seed`` would draw:
+    that comes from the global RNG). Strength 0 returns ``noise`` itself and 1 the variation noise; in between,
+    slerp keeps the norm the sampler expects of starting noise, where lerp would shrink it (to ~0.71x at 0.5) and
+    start the trajectory under-noised. Uses no global RNG state.
+
+    Raises:
+        ValueError: ``strength`` outside [0, 1].
+    """
+    w = float(strength)
+    if not 0.0 <= w <= 1.0:
+        raise ValueError(f"variation strength must be in [0, 1], got {strength!r}")
+    if w == 0.0:
+        return noise
+    var = torch.stack(
+        [
+            torch.randn(noise.shape[1:], generator=torch.Generator().manual_seed(int(seed) + i))
+            for i in range(len(noise))
+        ]
+    ).to(noise.device)
+    if w == 1.0:
+        return var.to(noise.dtype)
+    a, b = noise.float().flatten(1), var.flatten(1)
+    omega = torch.acos(F.cosine_similarity(a, b, dim=1).clamp(-1.0, 1.0)).unsqueeze(1)
+    sin = torch.sin(omega)
+    arc = (torch.sin((1.0 - w) * omega) * a + torch.sin(w * omega) * b) / sin.clamp_min(1e-4)
+    # Near-parallel noises (sin -> 0) take the straight line, which there coincides with the arc.
+    out = torch.where(sin > 1e-4, arc, (1.0 - w) * a + w * b)
+    return out.view_as(noise).to(noise.dtype)
+
+
 def create_diffusion(
     timestep_respacing: str = "",
     num_timesteps: int = 1000,
@@ -307,6 +341,22 @@ class GaussianDiffusion:
         """Forward diffusion ``x_t = sqrt(abar) x_0 + sqrt(1 - abar) noise`` (pass the exact training noise)."""
         if noise is None:
             noise = torch.randn_like(x_start)
+        if x_start.is_cuda:
+            t_idx = t if torch.is_tensor(t) else torch.as_tensor(t, device=x_start.device)
+            if t_idx.ndim == 0:
+                t_idx = t_idx.expand(x_start.shape[0])
+            self._to_device(x_start.device)
+            from models.triton_ops import triton_q_sample
+
+            fused = triton_q_sample(
+                x_start,
+                noise,
+                t_idx.long(),
+                self.sqrt_alpha_cumprod,
+                self.sqrt_one_minus_alpha_cumprod,
+            )
+            if fused is not None:
+                return fused
         return (
             self._coef("sqrt_alpha_cumprod", t, x_start) * x_start
             + self._coef("sqrt_one_minus_alpha_cumprod", t, x_start) * noise
@@ -466,12 +516,45 @@ class GaussianDiffusion:
         self.timesteps = torch.from_numpy(np.array(steps, dtype=np.int64))
         return self.timesteps
 
-    def set_timesteps_from(self, num_inference_steps: int, t_start: int):
-        """Img2img / from-z: timesteps from t_start down to 0 (FLUX/SD-style)."""
+    def set_timesteps_from(
+        self,
+        num_inference_steps: int,
+        t_start: int,
+        timestep_schedule: str | None = None,
+        *,
+        karras_rho: float = 7.0,
+    ):
+        """Resume from ``t_start``. With no schedule, keep the linear img2img grid.
+
+        When ``timestep_schedule`` is set, clip that schedule to ``t_start`` so hires, Restart,
+        img2img and beam resume follow the same grid family as the from-noise pass.
+        """
         t_start = min(max(0, int(t_start)), self.num_timesteps - 1)
-        # High noise -> low, strictly decreasing: repeated indices would be zero-length solver steps.
-        steps = np.unique(np.round(np.linspace(t_start, 0, num_inference_steps)).astype(np.int64))[::-1]
-        self.timesteps = torch.from_numpy(steps.copy())
+        name = str(timestep_schedule or "").strip()
+        if not name or name.lower() in {"linear", "img2img"}:
+            # High noise -> low, strictly decreasing: repeated indices would be zero-length solver steps.
+            steps = np.unique(np.round(np.linspace(t_start, 0, num_inference_steps)).astype(np.int64))[::-1]
+        else:
+            full = build_inference_timesteps(
+                name,
+                self.num_timesteps,
+                max(2, int(num_inference_steps)),
+                self._abar_host,
+                karras_rho=float(karras_rho),
+            )
+            clipped = [int(t) for t in full if int(t) <= t_start]
+            if not clipped or clipped[0] != t_start:
+                clipped = [t_start, *[t for t in clipped if t < t_start]]
+            if clipped[-1] != 0:
+                clipped.append(0)
+            ordered: list[int] = []
+            seen: set[int] = set()
+            for t in clipped:
+                if t not in seen:
+                    seen.add(t)
+                    ordered.append(t)
+            steps = np.array(ordered, dtype=np.int64)
+        self.timesteps = torch.from_numpy(np.array(steps, dtype=np.int64).copy())
         return self.timesteps
 
     def _dynamic_threshold(
@@ -597,6 +680,8 @@ class GaussianDiffusion:
         flow_shift: float = 1.0,
         flow_shift_ref_hw: tuple[int, int] | None = None,
         flow_init_noise: torch.Tensor | None = None,
+        variation_seed: int = 0,
+        variation_strength: float = 0.0,
         return_intermediate_state: bool = False,
         feature_cache_delta_threshold: float = 0.0,
         feature_cache_max_reuse: int = 2,
@@ -620,6 +705,8 @@ class GaussianDiffusion:
         slg_skip_blocks: str = "",
         slg_start_frac: float = 0.01,
         slg_stop_frac: float = 0.30,
+        autoguide_scale: float = 0.0,
+        guide_model: Any = None,
         qsilk_micrograin: float = 0.0,
         detail_amount: float = 0.0,
         detail_start: float = 0.2,
@@ -658,14 +745,18 @@ class GaussianDiffusion:
         **Stochasticity**: ``eta`` (default 1 for ``dpmpp_2m_sde``, else 0) drives ``ddim``/``heun`` (VP)
         and the ``dpmpp_2m_sde`` solvers. ``sde_band="lo,hi"`` limits noise injection to EDM noise levels
         in [lo, hi] (VP ``sqrt((1-abar)/abar)``, flow ``s/(1-s)``); ``step_noise_scales`` multiplies eta per
-        step. Asking for noise from an ODE solver raises ``ValueError``.
+        step. Asking for noise from an ODE solver raises ``ValueError``. ``variation_strength`` > 0 slerps the
+        starting noise (drawn, or ``flow_init_noise``) toward ``variation_seed``'s per image
+        (``variation_noise``); a resumed ``x_init`` is left as is.
 
         **x0 post-processing** on every model evaluation: epsilon scaling against exposure bias (Ning et al.,
         ICLR 2024; ``eps / (eps_scale + eps_scale_k * t)``, off at 1.0), then dynamic thresholding
         (``dynamic_threshold_*``, see ``_dynamic_threshold``).
 
         **Guidance** (``utils.generation.guidance``; every enabled term composes): cfg_rescale, apg_*,
-        fdg_low/fdg_high, cfg_zero_star, cfg_interval, tcfg_damping, pag_*, slg_*. ``cfg_guidance_schedule``
+        fdg_low/fdg_high, cfg_zero_star, cfg_interval, tcfg_damping, pag_*, slg_*, and autoguidance
+        (``guide_model``, a weaker checkpoint, at ``autoguide_scale``; not applied by regional CFG, like PAG
+        and SLG). ``cfg_guidance_schedule``
         (linear, cosine, piecewise, snr) or the holy-grail ramp scales CFG per step. ``sag_*``: blur
         self-attention guidance. ``attention_layout_plan``: Dense Diffusion layout bias on the cross-attention
         of the plan's steps.
@@ -733,6 +824,8 @@ class GaussianDiffusion:
             tcfg_damping=float(tcfg_damping),
             pag_scale=float(pag_scale),
             slg_scale=float(slg_scale),
+            autoguide_scale=float(autoguide_scale),
+            guide_model=guide_model,
             ideas=ideas or None,
             slg_window=(float(slg_start_frac), float(slg_stop_frac)),
         )
@@ -761,16 +854,23 @@ class GaussianDiffusion:
             )
             n_steps = len(grid) - 1
         else:
+            ts_name = str(timestep_schedule if timestep_schedule is not None else scheduler).strip()
             if resume:
                 x = x_init.to(device=device, dtype=dtype)
-                timesteps = self.set_timesteps_from(num_inference_steps, start_timestep).to(device)
+                timesteps = self.set_timesteps_from(
+                    num_inference_steps,
+                    start_timestep,
+                    timestep_schedule=ts_name,
+                    karras_rho=float(karras_rho),
+                ).to(device)
             else:
                 x = torch.randn(shape, device=device, dtype=dtype)
-                ts_name = str(timestep_schedule if timestep_schedule is not None else scheduler).strip()
                 timesteps = self.set_timesteps(
                     num_inference_steps, timestep_schedule=ts_name, karras_rho=float(karras_rho)
                 ).to(device)
             n_steps = len(timesteps)
+        if not resume:
+            x = variation_noise(x, variation_seed, variation_strength)
         if ideas:
             ideas.begin(n_steps, shape)
             if not resume:
@@ -912,7 +1012,7 @@ class GaussianDiffusion:
             use_cfg = cs != 1.0 and bool(mk_u)
             dm = detail[min(i, len(detail) - 1)] if detail else 1.0
             t_model = t_batch if dm == 1.0 else t_batch * dm
-            if use_cfg or g.pag or g.slg_active(i, n_steps) or g.zero_init_active(i, n_steps, flow=flow):
+            if use_cfg or g.pag or g.autoguide or g.slg_active(i, n_steps) or g.zero_init_active(i, n_steps, flow=flow):
                 affine, sigma = self._guidance_space(t_batch, x_in.ndim, flow=flow, need_sigma=g.interval is not None)
                 if regional_cfg_plan is not None and use_cfg:
                     from utils.generation.regional import regional_cfg_forward

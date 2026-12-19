@@ -26,6 +26,13 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 import torch
+from utils.modeling.checkpoints import (
+    atomic_torch_save,
+    hydrate_train_config,
+    load_checkpoint_file,
+    serialize_train_config,
+)
+from utils.runtime import to_plain_dict
 
 _PROG = "python -m scripts.tools enhanced"
 _FEATURES = ("spatial_control", "anatomy_awareness", "text_rendering", "consistency")
@@ -51,10 +58,10 @@ def save_model_checkpoint(out: Path, *, image_size: int = 512) -> Path:
         setattr(cfg, k, v)
     total_params = sum(p.numel() for p in model.parameters())
     out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
+    atomic_torch_save(
         {
             "model": model.state_dict(),
-            "config": cfg,
+            "config": to_plain_dict(cfg),
             "step": 0,
             "epoch": 0,
             "model_name": "EnhancedDiT-XL/2",
@@ -64,7 +71,7 @@ def save_model_checkpoint(out: Path, *, image_size: int = 512) -> Path:
         out,
     )
     EnhancedDiT_XL_2(input_size=image_size // 8, **kwargs).load_state_dict(
-        torch.load(out, map_location="cpu", weights_only=False)["model"]
+        torch.load(out, map_location="cpu", weights_only=True)["model"]
     )
     print(f"Saved {out} ({total_params / 1e9:.2f}B params, {out.stat().st_size / 1024**3:.2f} GB); reload verified.")
     return out
@@ -240,7 +247,7 @@ def _train_main(argv: list[str]) -> int:
             "optimizer": optimizer.state_dict(),
             "step": step,
             "epoch": epoch,
-            "config": cfg,
+            "config": serialize_train_config(cfg),
             **extra,
         }
 
@@ -292,13 +299,13 @@ def _train_main(argv: list[str]) -> int:
             if rank == 0 and step % 5000 == 0:
                 losses_out = {k: v.item() if torch.is_tensor(v) else v for k, v in losses.items()}
                 path = ckpt_dir / f"checkpoint_step_{step:06d}.pt"
-                torch.save(checkpoint(step, epoch, losses=losses_out), path)
+                atomic_torch_save(checkpoint(step, epoch, losses=losses_out), path)
                 logger.info(f"Saved checkpoint: {path}")
 
     if rank == 0:
         progress_bar.close()
         final_path = ckpt_dir / "final_checkpoint.pt"
-        torch.save(checkpoint(step, cfg.epochs), final_path)
+        atomic_torch_save(checkpoint(step, cfg.epochs), final_path)
         logger.info(f"Saved final checkpoint: {final_path}")
         metrics_tracker.save_summary()
         logger.info("Enhanced training completed!")
@@ -374,8 +381,8 @@ def _scene_boxes(n: int, layout_type: str) -> list[tuple[float, float, float, fl
 def load_enhanced_model(checkpoint_path: str, device: str = "cuda"):
     from models.dit_variants import EnhancedDiT_models
 
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    config = checkpoint["config"]
+    checkpoint = load_checkpoint_file(checkpoint_path)
+    config = hydrate_train_config(checkpoint["config"])
     model_name = getattr(config, "model_name", "EnhancedDiT-XL/2")
     model_fn = EnhancedDiT_models.get(model_name)
     if model_fn is None:

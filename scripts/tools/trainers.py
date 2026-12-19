@@ -557,6 +557,9 @@ def _flow_grpo_main(argv: list[str]) -> int:
         latents: list[torch.Tensor] = []
         for z in rollouts():
             rgb = decode_latent_to_rgb_uint8(z, vae, latent_scale=latent_scale, ae_type=ae_type, rae_bridge=rae_bridge)
+            from utils.safety.minor_guard import is_sexual, require_training_image_allowed
+
+            require_training_image_allowed(rgb, sexual=is_sexual(prompt))
             rewards.append(reward(rgb, prompt))
             latents.append(z.detach())
 
@@ -1211,6 +1214,13 @@ def _video_main(argv: list[str]) -> int:
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--cond-dropout", type=float, default=0.1, help="Per-sample probability of a zero context (CFG)")
     p.add_argument("--i2v-prob", type=float, default=0.0, help="Per-sample probability of a clean first-frame lock")
+    p.add_argument(
+        "--frame-noise",
+        type=float,
+        default=0.0,
+        help="Per-sample probability of a continuation row: a random number of leading frames are given clean "
+        "(per-frame timestep 0, no loss) and the rest denoised, so extend_video_latents can continue clips",
+    )
     p.add_argument("--shift", type=float, default=3.0, help="Flow-time shift (SD3); more noise for video")
     p.add_argument("--context-dim", type=int, default=768)
     p.add_argument("--device", type=str, default="cpu")
@@ -1230,6 +1240,8 @@ def _video_main(argv: list[str]) -> int:
         p.error("--lr must be positive and finite")
     if not math.isfinite(args.permanence_weight) or args.permanence_weight < 0:
         p.error("--permanence-weight must be nonnegative and finite")
+    if not 0.0 <= args.frame_noise <= 1.0:
+        p.error("--frame-noise must be in [0, 1]")
     out_dir = Path(args.out).resolve().parent
     if any(d and out_dir == Path(d).resolve() for d in (args.latents_dir, args.image_latents_dir)):
         p.error("--out must be outside the latent directories, or the checkpoint is read back as a training clip")
@@ -1332,13 +1344,24 @@ def _video_main(argv: list[str]) -> int:
                 # The lock replaces frame 0 batch-wide, so unlocked rows get their own noisy frame back (a no-op).
                 kwargs["first_frame_latent"] = torch.where(lock.view(b, 1, 1, 1), x0[:, :, 0], x_t[:, :, 0])
                 weight[lock, :, 0] = 0.0  # a given frame is not a prediction
+        t_model = t_idx
+        if args.frame_noise > 0 and frames > 1:
+            rows = torch.rand(b, device=device) < float(args.frame_noise)
+            if bool(rows.any()):
+                # Diffusion forcing (Chen et al. 2024) restricted to what sampling uses: the first k frames are
+                # given clean, flagged by their own timestep 0, and the rest share the row's noise level.
+                k = torch.randint(1, frames, (b, 1), device=device)
+                given = rows[:, None] & (torch.arange(frames, device=device) < k)
+                t_model = t_idx[:, None].expand(b, frames).masked_fill(given, 0)
+                x_t = torch.where(given.view(b, 1, frames, 1, 1), x0, x_t)
+                weight = weight * (~given).view(b, 1, frames, 1, 1)
         if use_slots:
             kwargs["return_slots"] = True
         for g in opt.param_groups:
             g["lr"] = _video_lr(step, base=args.lr, warmup=args.warmup_steps, total=total)
 
         with autocast:
-            out = model(x_t, t_idx, **kwargs)
+            out = model(x_t, t_model, **kwargs)
         slots = None
         if isinstance(out, tuple):
             out, slots = out

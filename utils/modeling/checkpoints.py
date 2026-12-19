@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import random
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,12 +21,60 @@ if TYPE_CHECKING:
     from models.conditioning import RAELatentBridge
 
 
-def load_checkpoint_file(path: str | Path) -> dict[str, Any]:
-    """``torch.load`` on CPU, memory-mapped when the file is a zip checkpoint (no full read up front)."""
+def _torch_load_cpu(path: str | Path, *, weights_only: bool) -> Any:
+    """``torch.load`` on CPU, memory-mapped when the file is a zip checkpoint."""
     try:
-        return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        return torch.load(path, map_location="cpu", weights_only=weights_only, mmap=True)
     except RuntimeError:  # legacy (non-zip) serialization cannot be mmapped
-        return torch.load(path, map_location="cpu", weights_only=False)
+        return torch.load(path, map_location="cpu", weights_only=weights_only)
+
+
+def load_checkpoint_file(path: str | Path) -> dict[str, Any]:
+    """Load an SDX checkpoint on CPU.
+
+    New checkpoints store a plain config dict and list-form NumPy RNG state, so they load with
+    ``weights_only=True``. Older files that pickle ``TrainConfig`` or a NumPy RNG tuple fall back to
+    unrestricted unpickling so resume stays compatible. Callers that read files from untrusted
+    sources should still treat the fallback as unsafe.
+    """
+    try:
+        ckpt = _torch_load_cpu(path, weights_only=True)
+    except pickle.UnpicklingError:
+        ckpt = _torch_load_cpu(path, weights_only=False)
+    if not isinstance(ckpt, dict):
+        raise TypeError(f"Checkpoint {path} is a {type(ckpt).__name__}, not a dict")
+    return ckpt
+
+
+def serialize_train_config(config: Any) -> dict[str, Any] | Any:
+    """Store ``TrainConfig`` as a plain dict so the checkpoint does not need pickle."""
+    if config is None or isinstance(config, dict):
+        return config
+    return to_plain_dict(config)
+
+
+def hydrate_train_config(config: Any) -> Any:
+    """Rebuild ``TrainConfig`` from a saved mapping; leave dataclasses and unknown objects unchanged.
+
+    ``get_dit_build_kwargs`` reads fields with ``getattr``. A raw dict would silently take defaults
+    (``getattr({"image_size": 512}, "image_size", 256)`` is 256), so DiT loaders must hydrate first.
+    Unknown keys from older configs are dropped.
+    """
+    if not isinstance(config, Mapping) or isinstance(config, (str, bytes)):
+        return config
+    from config.train_config import TrainConfig
+
+    allowed = {f.name for f in fields(TrainConfig)}
+    return TrainConfig(**{k: v for k, v in config.items() if k in allowed})
+
+
+def config_attr(config: Any, name: str, default: Any = None) -> Any:
+    """Read one config field from a ``TrainConfig``, mapping, or ``None``."""
+    if config is None:
+        return default
+    if isinstance(config, Mapping):
+        return config.get(name, default)
+    return getattr(config, name, default)
 
 
 def atomic_torch_save(obj: Any, path: str | Path) -> None:
@@ -44,15 +93,29 @@ def atomic_torch_save(obj: Any, path: str | Path) -> None:
 
 
 def rng_state() -> dict[str, Any]:
-    """Python, NumPy, torch CPU and every CUDA device's RNG state (for resumable checkpoints)."""
+    """Python, NumPy, torch CPU and every CUDA device's RNG state (for resumable checkpoints).
+
+    NumPy's state tuple contains an ``ndarray``, which ``weights_only=True`` rejects. The key array is
+    stored as a Python list of ints so new checkpoints stay pickle-free.
+    """
     import numpy as np
 
+    np_state = np.random.get_state()
     return {
         "python": random.getstate(),
-        "numpy": np.random.get_state(),
+        "numpy": [np_state[0], np_state[1].tolist(), int(np_state[2]), int(np_state[3]), float(np_state[4])],
         "torch": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
     }
+
+
+def _numpy_rng_tuple(state: Any) -> tuple:
+    """Accept both the list form written by :func:`rng_state` and legacy NumPy ``get_state`` tuples."""
+    import numpy as np
+
+    if isinstance(state, (list, tuple)) and len(state) == 5 and isinstance(state[1], list):
+        return (state[0], np.asarray(state[1], dtype=np.uint32), int(state[2]), int(state[3]), float(state[4]))
+    return tuple(state)
 
 
 def set_rng_state(state: dict[str, Any]) -> None:
@@ -60,7 +123,7 @@ def set_rng_state(state: dict[str, Any]) -> None:
     import numpy as np
 
     random.setstate(state["python"])
-    np.random.set_state(state["numpy"])
+    np.random.set_state(_numpy_rng_tuple(state["numpy"]))
     torch.set_rng_state(state["torch"])
     n_dev = torch.cuda.device_count() if torch.cuda.is_available() else 0
     for i, s in enumerate(list(state.get("cuda") or [])[:n_dev]):
@@ -83,7 +146,7 @@ def load_dit_text_checkpoint(
     from models.conditioning import RAELatentBridge
 
     checkpoint_data = load_checkpoint_file(ckpt_path)
-    config = checkpoint_data.get("config")
+    config = hydrate_train_config(checkpoint_data.get("config"))
     if config is None:
         raise ValueError("Checkpoint must contain config")
 
@@ -96,7 +159,9 @@ def load_dit_text_checkpoint(
             "Or train a DiT-*-Text checkpoint with train.py to use sample.py."
         )
 
-    model_builder = DiT_models_text.get(model_name) or DiT_models_text["DiT-XL/2-Text"]
+    model_builder = DiT_models_text.get(model_name)
+    if model_builder is None:
+        raise ValueError(f"Checkpoint model_name {model_name!r} is not a registered DiT-Text architecture")
     model = model_builder(**get_dit_build_kwargs(config, class_dropout_prob=0.0))
     use_ema = bool(checkpoint_data.get("ema"))
     model.load_state_dict(checkpoint_data["ema"] if use_ema else checkpoint_data.get("model"), strict=True)
@@ -109,8 +174,10 @@ def load_dit_text_checkpoint(
     rae_bridge = None
     rae_bridge_state_dict = _aux("rae_latent_bridge")
     if isinstance(rae_bridge_state_dict, dict) and rae_bridge_state_dict.get("to_dit.weight") is not None:
-        rae_channels = int(rae_bridge_state_dict["to_dit.weight"].shape[1])
-        rae_bridge = RAELatentBridge(rae_channels, 4)
+        dit_weight = rae_bridge_state_dict["to_dit.weight"]
+        rae_channels = int(dit_weight.shape[1])
+        dit_channels = int(dit_weight.shape[0])
+        rae_bridge = RAELatentBridge(rae_channels, dit_channels)
         rae_bridge.load_state_dict(rae_bridge_state_dict, strict=True)
         rae_bridge = rae_bridge.to(device).eval()
 
@@ -123,7 +190,7 @@ def load_dit_text_checkpoint(
 def finetuned_checkpoint(model, config, rae_bridge=None, fusion_sd: dict | None = None, **extra) -> dict:
     """Checkpoint of a model fine-tuned from :func:`load_dit_text_checkpoint` output (weights double as ``ema``),
     keeping the RAE bridge and text-encoder fusion it was loaded with so inference still finds them."""
-    ckpt = {"model": model.state_dict(), "ema": model.state_dict(), "config": config, **extra}
+    ckpt = {"model": model.state_dict(), "ema": model.state_dict(), "config": serialize_train_config(config), **extra}
     if rae_bridge is not None:
         ckpt["rae_latent_bridge"] = rae_bridge.state_dict()
     if fusion_sd:

@@ -62,6 +62,12 @@ SDX_API int sdx_cuda_l2_normalize_rows_f32_host(float *host_data, int n_rows, in
 SDX_API int sdx_cuda_style_pick_best_f32_host(const float *query, const float *candidates, int n_cand, int dim,
                                               int *out_index, float *out_score);
 
+/* HLSL D3D11 alpha-over of packed float32 RGBA (H*W*4). 0 on success. */
+SDX_API int sdx_hlsl_alpha_over_f32(const float *fg, const float *bg, float *out, int height, int width);
+
+/* C image helper: mean Rec.601 luma of packed uint8 HWC. 0 on success. */
+SDX_API int sdx_c_mean_luma_u8(const unsigned char *hwc, int height, int width, int channels, double *out_mean);
+
 #ifdef __cplusplus
 }
 #endif

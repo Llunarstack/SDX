@@ -11,6 +11,7 @@ renormalise. Score candidates before any seeded grain / capture finish.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -22,6 +23,8 @@ from typing import Any, cast
 import numpy as np
 
 from utils.quality.finishing import rgb_to_luminance
+
+_LOG = logging.getLogger(__name__)
 
 try:
     from utils.native import (
@@ -628,7 +631,9 @@ def _score_vit_quality(rgb_images: Sequence[np.ndarray], ctx: PickContext) -> li
         from vit_quality.model import cached_vit_scorer
 
         scorer = cached_vit_scorer(ckpt, str(ctx.device))
-    except Exception:
+    except Exception as exc:
+        # The user named this checkpoint: say why the vit term is dropped from the pick.
+        _LOG.warning("vit_quality scorer %s failed to load (%s: %s); picking without it", ckpt, type(exc).__name__, exc)
         return None
     views: list[Any] = []
     owner: list[int] = []

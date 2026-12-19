@@ -670,12 +670,34 @@ class TestAysSchedules:
             assert np.all(np.diff(idx.astype(np.int64)) < 0), f"{name} must be strictly descending"
             assert int(idx[0]) > int(idx[-1])
 
+    def test_resume_clips_ays_dit_instead_of_a_linear_grid(self):
+        diff = create_diffusion()
+        linear = diff.set_timesteps_from(6, 200).tolist()
+        clipped = diff.set_timesteps_from(6, 200, timestep_schedule="ays_dit").tolist()
+        assert clipped[0] == 200 and clipped[-1] == 0
+        assert clipped != linear
+        assert all(a > b for a, b in zip(clipped, clipped[1:]))
+
     def test_ays_dit_registered(self):
         from diffusion.solvers import list_timestep_schedules
 
         names = set(list_timestep_schedules())
         assert "ays" in names
         assert "ays_dit" in names
+
+    @pytest.mark.parametrize("name", ["ays", "ays_dit", "ddim", "snr_uniform", "euler"])
+    @pytest.mark.parametrize("n", [28, 49, 50, 200])
+    def test_schedule_keeps_requested_length_and_endpoints(self, name, n):
+        from diffusion.schedules import get_beta_schedule
+        from diffusion.solvers import build_inference_timesteps
+
+        beta = get_beta_schedule("linear", 1000)
+        ac = np.cumprod(1.0 - beta)
+        idx = build_inference_timesteps(name, 1000, n, ac)
+        assert idx.shape[0] == n
+        assert np.all(np.diff(idx.astype(np.int64)) < 0)
+        assert int(idx[0]) == 999
+        assert int(idx[-1]) == 0
 
 
 class TestFlowSGrid:
@@ -1012,6 +1034,71 @@ def test_pag_batched_matches_separate_forwards() -> None:
     op = model(x, t, pag_blocks=(2,), pag_from=0, **mk_c)
     assert not torch.allclose(op, oc, atol=1e-4)
     assert torch.allclose(out, ou + 4.0 * (oc - ou) + 3.0 * (oc - op), atol=1e-4)
+
+
+@torch.no_grad()
+def test_autoguide_adds_weak_model_difference() -> None:
+    model, weak = _tiny_dit(), _tiny_dit()
+    for p in weak.parameters():
+        torch.nn.init.normal_(p, std=0.05)
+    x = torch.randn(2, 4, 8, 8)
+    t = torch.full((2,), 500, dtype=torch.long)
+    mk_c = {"encoder_hidden_states": torch.randn(2, 5, 16)}
+    mk_u = {"encoder_hidden_states": torch.zeros(2, 5, 16)}
+    kw = dict(model_kwargs_cond=mk_c, model_kwargs_uncond=mk_u, cfg_scale=4.0)
+    oc, ou, ow = model(x, t, **mk_c), model(x, t, **mk_u), weak(x, t, **mk_c)
+    out = batched_cfg_forward(model, x, t, guidance=GuidanceConfig(autoguide_scale=0.5, guide_model=weak), **kw)
+    assert torch.allclose(out, ou + 4.0 * (oc - ou) + 0.5 * (oc - ow), atol=1e-4)
+    off = batched_cfg_forward(model, x, t, guidance=GuidanceConfig(guide_model=weak), **kw)
+    assert torch.allclose(off, ou + 4.0 * (oc - ou), atol=1e-4)
+
+
+@torch.no_grad()
+def test_sample_loop_autoguide_without_cfg() -> None:
+    """Autoguidance alone (no uncond branch) still takes the guided path and calls the weak model every step."""
+    model, weak = _tiny_dit(), _tiny_dit()
+    for p in weak.parameters():
+        torch.nn.init.normal_(p, std=0.05)
+    calls = []
+    weak.register_forward_hook(lambda *_: calls.append(1))
+    diff = create_diffusion(num_timesteps=100)
+    kw = dict(
+        model_kwargs_cond={"encoder_hidden_states": torch.randn(1, 5, 16)},
+        cfg_scale=1.0,
+        num_inference_steps=4,
+        device="cpu",
+        flow_matching_sample=True,
+        flow_solver="euler",
+        flow_init_noise=torch.randn(1, 4, 8, 8),
+    )
+    plain = diff.sample_loop(model, (1, 4, 8, 8), **kw)
+    guided = diff.sample_loop(model, (1, 4, 8, 8), guide_model=weak, autoguide_scale=0.5, **kw)
+    assert len(calls) == 4 and not torch.allclose(plain, guided)
+
+
+def test_load_guide_model_checks_pairing_and_spaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import utils.generation.sample_core as sc
+
+    main_cfg = SimpleNamespace(prediction_type="v", flow_matching_training=True, latent_channels=16)
+    guide_cfg = SimpleNamespace(**vars(main_cfg))
+    weak = _tiny_dit().train()
+    monkeypatch.setattr(sc, "load_model_from_ckpt", lambda path, device: (weak, guide_cfg, None, None))
+
+    def args(ckpt: str, scale: float) -> SimpleNamespace:
+        return SimpleNamespace(autoguide_ckpt=ckpt, autoguide_scale=scale)
+
+    assert sc.load_guide_model(args("", 0.0), main_cfg, "cpu") is None
+    with pytest.raises(ValueError, match="go together"):
+        sc.load_guide_model(args("weak.pt", 0.0), main_cfg, "cpu")
+    with pytest.raises(ValueError, match="go together"):
+        sc.load_guide_model(args("", 0.5), main_cfg, "cpu")
+    loaded = sc.load_guide_model(args("weak.pt", 0.5), main_cfg, "cpu")
+    assert loaded is weak and not loaded.training
+    guide_cfg.prediction_type = "epsilon"
+    with pytest.raises(ValueError, match="prediction_type"):
+        sc.load_guide_model(args("weak.pt", 0.5), main_cfg, "cpu")
 
 
 @torch.no_grad()

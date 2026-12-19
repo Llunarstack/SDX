@@ -12,6 +12,8 @@ from utils.world.timeline import Event, Timeline
 GRAVITY = 9.81
 RADIUS = 0.16
 DURATION = 2
+MODES = {"wood": (196, 19), "steel": (659, 7)}  # fundamental Hz, decay 1/s
+PARTIAL = (2.63, 0.45)  # second mode: frequency ratio to the fundamental, relative amplitude
 
 
 @dataclass(frozen=True)
@@ -40,12 +42,13 @@ class Clip:
     audio: np.ndarray
 
 
-def _ring(out: np.ndarray, start: int, sr: int, material: str, speed: float) -> None:
-    """Damped modes. Frequencies and envelopes are illustrative, not calibrated."""
+def ring(out: np.ndarray, start: int, sr: int, material: str, speed: float) -> None:
+    """Add one impact's damped modes from ``start``; louder with speed. Illustrative, not calibrated."""
     t = np.arange(len(out) - start, dtype=np.float64) / sr
-    freq, decay = (196, 19) if material == "wood" else (659, 7)
-    modes = np.cos(2 * math.pi * freq * t) + 0.45 * np.cos(2 * math.pi * 2.63 * freq * t)
-    out[start:] = (0.075 * speed) * modes * np.exp(-decay * t)
+    freq, decay = MODES[material]
+    ratio, weight = PARTIAL
+    modes = np.cos(2 * math.pi * freq * t) + weight * np.cos(2 * math.pi * ratio * freq * t)
+    out[start:] += (0.075 * speed) * modes * np.exp(-decay * t)
 
 
 def simulate(drop: Drop) -> Clip:
@@ -64,5 +67,5 @@ def simulate(drop: Drop) -> Clip:
     heights = np.maximum(0, drop.height_m - 0.5 * GRAVITY * elapsed**2)
     heights[clock.frame("contact") :] = 0
     audio = np.zeros(DURATION * clock.sample_rate, dtype=np.float32)
-    _ring(audio, clock.sample("sound"), clock.sample_rate, drop.material, speed)
+    ring(audio, clock.sample("sound"), clock.sample_rate, drop.material, speed)
     return Clip(clock, heights, audio)

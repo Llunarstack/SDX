@@ -128,6 +128,7 @@ from pipelines.video.scene import (
     validate_scene_graph,
 )
 from pipelines.video.segment_processor import (
+    ProcessOptions,
     RetryPolicy,
     SampleOptions,
     apply_cli_overrides_to_process_options,
@@ -141,6 +142,7 @@ from pipelines.video.segment_processor import (
     plan_videomax,
     pose_control_args,
     pose_from_rig_boxes,
+    process_segment,
     soft_architecture_lock_args,
     write_pose_control_image,
 )
@@ -1771,6 +1773,64 @@ def test_route_scene_neural_override():
     d = route_scene("anything", engine_override="neural")
     assert d.engine.value == "neural"
     assert d.edit_overrides.get("neural_engine") is True
+
+
+def _tiny_plan_and_assignment() -> tuple[VideoPlan, SegmentAssignment]:
+    shot = ShotSpec(
+        index=0,
+        prompt="a red ball rolling",
+        duration_sec=0.5,
+        shot_type="medium",
+        motion_hint="roll",
+    )
+    plan = VideoPlan(
+        mode=VideoMode.T2V,
+        user_prompt=shot.prompt,
+        timeline=MasterTimeline(fps=8.0, width=32, height=32, duration_sec=0.5),
+        shots=[shot],
+    )
+    return plan, SegmentAssignment(shot=shot, clip=None)
+
+
+def test_process_segment_neural_engine_needs_ckpt(tmp_path: Path, capsys):
+    plan, assignment = _tiny_plan_and_assignment()
+    frames, _q = process_segment(
+        assignment,
+        plan,
+        tmp_path / "work",
+        process_options=ProcessOptions(neural_engine=True),
+    )
+    assert frames
+    assert "neural video needs --ckpt" in capsys.readouterr().err
+
+
+def test_process_segment_neural_engine_calls_sampler_when_ckpt(tmp_path: Path, monkeypatch):
+    plan, assignment = _tiny_plan_and_assignment()
+    ckpt = tmp_path / "video.pt"
+    ckpt.write_bytes(b"placeholder")
+    called: dict[str, object] = {}
+
+    def fake_run(asg, pl, work_dir, **kwargs):
+        called["ckpt"] = kwargs.get("ckpt")
+        out = Path(work_dir) / "neural"
+        out.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for i in range(4):
+            fp = out / f"neural_{i:04d}.png"
+            save_frame_rgb(fp, np.full((32, 32, 3), 80, dtype=np.uint8))
+            paths.append(fp)
+        return paths, {"ops": ["neural_sample:fake"]}
+
+    monkeypatch.setattr("pipelines.video.neural_sample.run_neural_segment", fake_run)
+    frames, _q = process_segment(
+        assignment,
+        plan,
+        tmp_path / "work",
+        ckpt=str(ckpt),
+        process_options=ProcessOptions(neural_engine=True),
+    )
+    assert called["ckpt"] == str(ckpt)
+    assert len(frames) == 4
 
 
 def test_video_dit_sequence_context_video_upgrades():

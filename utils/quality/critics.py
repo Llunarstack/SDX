@@ -1498,6 +1498,22 @@ def perceptual_hash(path: Path, size: int = 8) -> str:
         return ""
 
 
+def file_blake3(path: Path) -> str:
+    """BLAKE3 hex digest, or ``""`` when blake3 is missing or the file cannot be read."""
+    try:
+        import blake3
+    except ImportError:
+        return ""
+    try:
+        hasher = blake3.blake3()
+        with Path(path).open("rb") as handle:
+            while chunk := handle.read(1 << 20):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return ""
+
+
 def file_md5(path: Path, *, prefer_native: bool = True) -> str:
     """Streaming MD5 hex (Rust ``file-md5`` when built); ``""`` when the file cannot be read."""
     from utils.native import file_md5_hex
@@ -1529,7 +1545,7 @@ def filter_jsonl_row(
     if cfg.dedup:
         img_path = _resolve_image(str(path), jsonl_dir=jsonl_dir, image_root=cfg.image_root)
         h = perceptual_hash(img_path) if cfg.dedup == "phash" else ""
-        h = h or file_md5(img_path, prefer_native=cfg.native_md5)
+        h = h or file_blake3(img_path) or file_md5(img_path, prefer_native=cfg.native_md5)
         if h and h in seen_hashes:
             return None, "dup"
         if h:

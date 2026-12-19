@@ -438,7 +438,9 @@ def peek_vit_quality_config(ckpt_path: str | Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        from utils.modeling.checkpoints import load_checkpoint_file
+
+        ckpt = load_checkpoint_file(path)
     except Exception:
         return {}
     if not isinstance(ckpt, dict):
@@ -456,7 +458,9 @@ def load_vit_quality_checkpoint(
     Load a ViT ``best.pt``-style checkpoint and return ``(model, config_dict)`` on CPU.
     """
     path = Path(ckpt_path)
-    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    from utils.modeling.checkpoints import load_checkpoint_file
+
+    ckpt = load_checkpoint_file(path)
     cfg = ckpt.get("config") or {}
     if not isinstance(cfg, dict):
         cfg = {}

@@ -165,6 +165,23 @@ static void subsample_evenly(const std::vector<int64_t> &d, int target_len, int 
     }
 }
 
+static void expand_strict_descending(std::vector<int64_t> *pts, int target_len) {
+    /* Insert into the largest gaps until the path has target_len unique descending indices. */
+    while (static_cast<int>(pts->size()) < target_len) {
+        int64_t best_gap = 0;
+        int best_i = -1;
+        for (size_t i = 0; i + 1 < pts->size(); ++i) {
+            const int64_t gap = (*pts)[i] - (*pts)[i + 1];
+            if (gap > best_gap) {
+                best_gap = gap;
+                best_i = static_cast<int>(i);
+            }
+        }
+        if (best_i < 0 || best_gap <= 1) break;
+        pts->insert(pts->begin() + best_i + 1, (*pts)[static_cast<size_t>(best_i)] - best_gap / 2);
+    }
+}
+
 extern "C" int64_t sdx_it_finalize_path(const int64_t *raw, int64_t raw_n, int target_len, int num_train, int64_t *out,
                                         int64_t out_cap) {
     if (out == nullptr || out_cap < 1 || num_train < 1) return -1;
@@ -177,14 +194,16 @@ extern "C" int64_t sdx_it_finalize_path(const int64_t *raw, int64_t raw_n, int t
     std::vector<int64_t> tmp;
     subsample_evenly(d, target_len, num_train, &tmp);
     /* Python returns the linspace directly when d has one element (duplicates allowed). */
-    const std::vector<int64_t> *res = &tmp;
+    std::vector<int64_t> res = tmp;
     if (d.size() != 1) {
         enforce_strict_descending(tmp.data(), static_cast<int64_t>(tmp.size()), num_train, &d);
-        res = &d;
+        res = d;
     }
-    if (static_cast<int64_t>(res->size()) > out_cap) return -1;
-    std::copy(res->begin(), res->end(), out);
-    return static_cast<int64_t>(res->size());
+    if (static_cast<int>(res.size()) < target_len) expand_strict_descending(&res, target_len);
+    if (static_cast<int>(res.size()) != target_len) return -1;
+    if (static_cast<int64_t>(res.size()) > out_cap) return -1;
+    std::copy(res.begin(), res.end(), out);
+    return static_cast<int64_t>(res.size());
 }
 
 /* ============================== beta schedule ============================== */

@@ -26,6 +26,9 @@ REPAIR_DESTS: tuple[str, ...] = (
     "deterministic",
     "no_cache",
     "inference_amp",
+    # starting noise (--wildcards-dir is absent: the repair gets the expanded prompt, which re-expands to itself)
+    "variation_seed",
+    "variation_strength",
     # sampler / guidance
     "dynamic_threshold_percentile",
     "dynamic_threshold_type",
@@ -56,6 +59,8 @@ REPAIR_DESTS: tuple[str, ...] = (
     "tcfg_damping",
     "slg_scale",
     "slg_skip_blocks",
+    "autoguide_ckpt",
+    "autoguide_scale",
     "pag_scale",
     "pag_blocks",
     "sag_blur_sigma",

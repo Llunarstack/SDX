@@ -32,6 +32,7 @@ from .dit import (
     xavier_init_linears,
 )
 from .dit_text import HybridDiTExtras
+from .triton_ops import GELU, LayerNorm, RMSNorm, SiLU
 
 
 class TimestepPatchScheduler:
@@ -135,10 +136,10 @@ class JumboToken(nn.Module):
         h = self.jumbo_size * ffn_expansion
         self.ffn = nn.Sequential(
             nn.Linear(self.jumbo_size, h, bias=False),
-            nn.GELU(),
+            GELU(),
             nn.Linear(h, self.jumbo_size, bias=False),
         )
-        self.norm = nn.LayerNorm(self.jumbo_size)
+        self.norm = LayerNorm(self.jumbo_size)
         self.token = nn.Parameter(torch.randn(1, 1, self.hidden_size) * 0.02)
         nn.init.xavier_uniform_(self.up_proj.weight)
         nn.init.zeros_(self.down_proj.weight)
@@ -158,9 +159,9 @@ class AdaLNModulation(nn.Module):
 
     def __init__(self, hidden_size: int, cond_dim: int):
         super().__init__()
-        self.norm = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm = LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(cond_dim, 6 * hidden_size, bias=True),
         )
         nn.init.zeros_(self.adaLN_modulation[-1].weight)
@@ -191,8 +192,8 @@ class SelfAttentionRoPE2D(nn.Module):
         self.qkv = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
         self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
         self.rope = RoPE2D(self.head_dim, base=rope_base)
 
         nn.init.zeros_(self.out_proj.weight)
@@ -259,7 +260,7 @@ class SuperiorViTBlock(nn.Module):
         self.use_window_attn = use_window_attn
 
         self.adaLN = AdaLNModulation(hidden_size, cond_dim)
-        self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm2 = LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
 
         if use_linear_attn:
             self.attn = LinearCompressedAttention(
@@ -272,14 +273,14 @@ class SuperiorViTBlock(nn.Module):
 
         if self.use_taca:
             self.cross_attn = TACA(hidden_size, text_dim, num_heads, qk_norm=qk_norm)
-            self.norm_cross = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+            self.norm_cross = LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
 
         self.ffn = (
             SwiGLUFFN(hidden_size)
             if use_swiglu
             else nn.Sequential(
                 nn.Linear(hidden_size, hidden_size * 4),
-                nn.GELU(),
+                GELU(),
                 nn.Linear(hidden_size * 4, hidden_size),
             )
         )
@@ -542,11 +543,11 @@ class SpatialControlModule(nn.Module):
         self.object_pos_embed = nn.Parameter(torch.randn(num_objects, hidden_size) * 0.02)
         self.spatial_encoder = nn.Sequential(
             nn.Linear(4, hidden_size // 2),  # x, y, w, h
-            nn.GELU(),
+            GELU(),
             nn.Linear(hidden_size // 2, hidden_size),
         )
         self.count_constraint = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size // 2), nn.GELU(), nn.Linear(hidden_size // 2, num_objects), nn.Sigmoid()
+            nn.Linear(hidden_size, hidden_size // 2), GELU(), nn.Linear(hidden_size // 2, num_objects), nn.Sigmoid()
         )
         self.spatial_attention = nn.MultiheadAttention(hidden_size, num_heads=8, batch_first=True)
 
@@ -574,9 +575,9 @@ class AnatomyAwareAttention(nn.Module):
         self.body_part_embeddings = nn.Parameter(torch.randn(10, hidden_size) * 0.02)
         self.anatomy_constraint = nn.Sequential(
             nn.Linear(hidden_size, hidden_size // 2),
-            nn.GELU(),
+            GELU(),
             nn.Linear(hidden_size // 2, hidden_size),
-            nn.LayerNorm(hidden_size),
+            LayerNorm(hidden_size),
         )
         self.hand_attention = nn.MultiheadAttention(hidden_size, num_heads=4, batch_first=True)
         self.finger_embeddings = nn.Parameter(torch.randn(5, hidden_size) * 0.02)
@@ -610,13 +611,13 @@ class TextRenderingLayer(nn.Module):
         self.typography_embeddings = nn.Parameter(torch.randn(20, hidden_size) * 0.02)
         self.text_position_net = nn.Sequential(
             nn.Linear(hidden_size + 2, hidden_size),  # +2 for the (x, y) text position
-            nn.GELU(),
+            GELU(),
             nn.Linear(hidden_size, hidden_size),
-            nn.LayerNorm(hidden_size),
+            LayerNorm(hidden_size),
         )
         self.char_attention = nn.MultiheadAttention(hidden_size, num_heads=8, batch_first=True)
         self.text_quality_net = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size * 2), nn.GELU(), nn.Linear(hidden_size * 2, hidden_size), nn.Dropout(0.1)
+            nn.Linear(hidden_size, hidden_size * 2), GELU(), nn.Linear(hidden_size * 2, hidden_size), nn.Dropout(0.1)
         )
 
     def forward(
@@ -650,9 +651,9 @@ class ConsistencyEmbedder(nn.Module):
         self.style_embeddings = nn.Embedding(max_styles, hidden_size)
         self.consistency_net = nn.Sequential(
             nn.Linear(hidden_size * 2, hidden_size),  # character + style
-            nn.GELU(),
+            GELU(),
             nn.Linear(hidden_size, hidden_size),
-            nn.LayerNorm(hidden_size),
+            LayerNorm(hidden_size),
         )
         self.character_memory = nn.Parameter(torch.randn(max_characters, hidden_size) * 0.02)
         self.style_memory = nn.Parameter(torch.randn(max_styles, hidden_size) * 0.02)

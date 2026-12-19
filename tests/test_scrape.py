@@ -309,3 +309,31 @@ def test_post_from_api():
     assert p.md5 == _md5_for_post(42)
     assert p.file_url.endswith(".pic.jpg")
     assert "animated" in p.tags
+
+
+def test_sexual_download_fails_closed_without_clip_weights(tmp_path: Path, monkeypatch):
+    from scripts import scrape
+    from utils.safety import minor_guard
+
+    monkeypatch.setattr(minor_guard, "_age_model", lambda: None)
+    img = tmp_path / "images"
+    img.mkdir()
+    path = img / "x.png"
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(path)
+    client = scrape.BooruClient.__new__(scrape.BooruClient)
+    client.images_dir = img
+    client._lock = __import__("threading").Lock()
+    client.stats = scrape.ScrapeStats()
+    client._seen_md5 = {"abc"}
+    post = Post(
+        site="danbooru",
+        id="1",
+        md5="abc",
+        file_url="https://example.invalid/x.png",
+        ext="png",
+        tags=["explicit"],
+        rating="e",
+    )
+    assert client._screen_paths(post, [path], path) is False
+    assert client.stats.skipped_image_age == 1
+    assert not path.exists()

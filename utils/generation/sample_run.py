@@ -26,6 +26,7 @@ from utils.generation.sample_core import (
     prepare_init_latents,
     renoise_for_grid,
     save_step_snapshot,
+    variation_kwargs,
 )
 from utils.generation.sample_prompt import build_prompt_plan, compose_prompt_additions, compose_user_prompt
 from utils.generation.tiled import maybe_tiled
@@ -480,6 +481,10 @@ def save_targets(args: Any, n: int, metric: str, best: int) -> list[tuple[int, P
     return targets
 
 
+# Report entries that reproduce an image together with its argv (the expanded dynamic prompt, the variation seed).
+_REPRO_KEYS = ("dynamic_prompt", "variation")
+
+
 def after_save(args: Any, plan: Any, metric: str, best: int, finals: list, report: dict) -> None:
     """Character session, feedback log, params sidecar, pick report, OCR repair, face-restore hook and grid."""
     out_path = Path(args.out)
@@ -539,6 +544,7 @@ def after_save(args: Any, plan: Any, metric: str, best: int, finals: list, repor
             f"tone_punch: {getattr(args, 'tone_punch', 0.0)}, chroma_smooth: {getattr(args, 'chroma_smooth', 0.0)}, "
             f"polish: {getattr(args, 'polish', 0.0)}",
         ]
+        lines += [f"{k}: {json.dumps(report[k], ensure_ascii=False)}" for k in _REPRO_KEYS if k in report]
         sidecar = out_path.parent / f"{stem}.txt"
         sidecar.write_text("\n".join(lines), encoding="utf-8")
         print(f"Saved params: {sidecar}")
@@ -570,12 +576,9 @@ def after_save(args: Any, plan: Any, metric: str, best: int, finals: list, repor
         or str(getattr(args, "export_psd", "") or "").strip()
         or bool(getattr(args, "immune_scan", False))
     ):
-        try:
-            from utils.generation.genesis_ops import apply_after_save
+        from utils.generation.genesis_ops import apply_after_save
 
-            apply_after_save(args, out_path)
-        except Exception as e:
-            print(f"genesis ops skipped: {e}", file=sys.stderr)
+        apply_after_save(args, out_path)
     ledger = str(getattr(args, "seed_ledger", "") or "").strip()
     if ledger:
         try:
@@ -600,7 +603,7 @@ def after_save(args: Any, plan: Any, metric: str, best: int, finals: list, repor
         try:
             from utils.world.run_manifest import write_run_manifest
 
-            write_run_manifest(out_path, args=args)
+            write_run_manifest(out_path, args=args, extra={k: report[k] for k in _REPRO_KEYS if k in report} or None)
         except Exception as e:
             print(f"run-manifest skipped: {e}", file=sys.stderr)
     if str(getattr(args, "look", "") or "").strip():
@@ -868,6 +871,8 @@ class Sampler:
             cfg_guidance_cosine_max_multiplier=float(getattr(args, "guidance_schedule_cosine_max", 1.0)),
             regional_cfg_plan=getattr(args, "_regional_cfg_plan", None),
             ideas=_idea_stack(args, m),
+            guide_model=m.guide_model,
+            **variation_kwargs(args),  # every pass starting from noise (main, beam, dual-stage); resumes ignore it
             **holy,
             **_guidance_stack_kwargs(args),
         )
@@ -952,7 +957,7 @@ class Sampler:
             num_inference_steps=max(4, int(n_steps)),
             x_init=x_t,
             start_timestep=t_s,
-            scheduler="euler",
+            **self.trajectory,
         )
 
     def renoise_resolve(self, x0: torch.Tensor, t_s: int, n_steps: int, cycles: int = 1) -> torch.Tensor:
@@ -1056,6 +1061,7 @@ def _guidance_stack_kwargs(args: Any) -> dict:
         pag_blocks=str(getattr(args, "pag_blocks", "auto") or "auto"),
         slg_scale=_f(args, "slg_scale", 0.0),
         slg_skip_blocks=str(getattr(args, "slg_skip_blocks", "auto") or "auto"),
+        autoguide_scale=_f(args, "autoguide_scale", 0.0),
         cfg_rejection_rerank=bool(getattr(args, "cfg_rejection_rerank", False))
         and int(getattr(args, "num", 1) or 1) > 1,
         dbc_separate_cfg=bool(getattr(args, "dbc_separate_cfg", False)) or _f(args, "block_cache_thresh", 0.0) > 0.0,
@@ -1084,7 +1090,9 @@ def _dual_stage(s: Sampler) -> torch.Tensor | None:
     ch, cw = snap_to_multiple(round(m.lat_h / div), patch), snap_to_multiple(round(m.lat_w / div), patch)
     layout_steps = int(getattr(args, "dual_layout_steps", 24) or 24)
     print(f"Dual-stage: layout latent {ch}x{cw} ({layout_steps} steps) -> {m.lat_h}x{m.lat_w}...", file=sys.stderr)
-    x0 = s.run((s.plan.num_gen, 4, ch, cw), num_inference_steps=layout_steps, **s.trajectory, **s.feature_kw)
+    x0 = s.run(
+        (s.plan.num_gen, s.m.latent_channels, ch, cw), num_inference_steps=layout_steps, **s.trajectory, **s.feature_kw
+    )
     with torch.no_grad():
         return s.renoise_refine(
             x0,
@@ -1501,7 +1509,9 @@ def sample_one_image_pil(
         model_kwargs_uncond["size_embed"] = sz
 
     latent_size = max(1, int(image_size) // 8)
-    shape = (1, 4, latent_size, latent_size)
+    raw_channels = getattr(model, "in_channels", 4)
+    latent_channels = int(raw_channels) if isinstance(raw_channels, int) and raw_channels > 0 else 4
+    shape = (1, latent_channels, latent_size, latent_size)
 
     loop_kw = dict(sample_loop_kwargs)
     eta = float(loop_kw.pop("eta", 0.0))
@@ -1614,6 +1624,10 @@ def expand_presets(args: Any) -> None:
 def parse_args(parser: Any, argv: list[str]) -> Any:
     args = parser.parse_args(argv)
     args._explicit_flags = explicit_flags(parser, argv)
+    try:
+        variation_kwargs(args)  # a bad pair fails here, before any checkpoint loads
+    except ValueError as e:
+        parser.error(str(e))
     return args
 
 
@@ -1756,6 +1770,30 @@ def _generate(parser: Any, args: Any, argv: list[str], m: Any = None) -> Any:
     if dev.type == "cuda" and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(dev)
     expand_presets(args)
+    intent_path = str(getattr(args, "write_intent", "") or "").strip()
+    intent_json = str(getattr(args, "intent_json", "") or "").strip()
+    apply_intent = bool(getattr(args, "apply_intent", False) or intent_path or intent_json)
+    if intent_path or intent_json or bool(getattr(args, "ask_intent", False)) or apply_intent:
+        from utils.prompt.creative_intent import build_intent_graph, intent_questions, load_intent_graph
+
+        graph = (
+            load_intent_graph(intent_json)
+            if intent_json
+            else build_intent_graph(
+                str(getattr(args, "prompt", "") or ""),
+                negative_prompt=str(getattr(args, "negative_prompt", "") or ""),
+            )
+        )
+        args._intent_graph = graph
+        if bool(getattr(args, "ask_intent", False)):
+            for item in intent_questions(graph):
+                print(f"Intent question ({item['slot']}): {item['question']}", file=sys.stderr)
+        if intent_path:
+            out_intent = Path(intent_path)
+            from utils.world.atomic_write import atomic_write_text
+
+            atomic_write_text(out_intent, json.dumps(graph.to_dict(), indent=2))
+            print(f"Wrote creative intent: {out_intent}")
     if run_early_exit(args, argv):
         return m
     if bool(getattr(args, "blender_controls", False)):
@@ -1773,6 +1811,10 @@ def _generate(parser: Any, args: Any, argv: list[str], m: Any = None) -> Any:
         set_linear_attention_fraction(float(args.linear_attn_fraction))
 
     compose_user_prompt(args, parser)
+    if getattr(args, "_dynamic_prompt", None):
+        report["dynamic_prompt"] = args._dynamic_prompt
+    if variation := variation_kwargs(args):
+        report["variation"] = variation
     resolve_quality_defaults(args, report)
     extras = compose_prompt_additions(args)
     from utils.generation.editing import apply_outpaint_args

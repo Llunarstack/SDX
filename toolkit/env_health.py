@@ -14,6 +14,7 @@ import importlib.util
 import json
 import platform
 import sys
+from pathlib import Path
 from typing import Any
 
 # Optional packages worth knowing about in a bug report.
@@ -31,6 +32,10 @@ _OPTIONAL_MODULES = (
     "cv2",
     "wandb",
     "tensorboard",
+    "imagehash",
+    "soundfile",
+    "polars",
+    "pynvml",
 )
 
 
@@ -72,6 +77,48 @@ def collect_env() -> dict[str, Any]:
         elif sys.platform == "linux":
             out["triton_hint"] = "pip install triton  # optional; many CUDA stacks bundle it with torch"
     out["optional_libs"] = {m: _version(m) for m in _OPTIONAL_MODULES}
+    try:
+        from models.triton_ops import triton_available
+
+        out["sdx_triton_kernels"] = bool(triton_available())
+    except Exception as e:
+        out["sdx_triton_kernels"] = f"unavailable: {e}"
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        name = pynvml.nvmlDeviceGetName(handle)
+        if isinstance(name, bytes):
+            name = name.decode("utf-8", "replace")
+        out["nvml"] = {
+            "name": name,
+            "memory_total_bytes": int(mem.total),
+            "memory_used_bytes": int(mem.used),
+        }
+        pynvml.nvmlShutdown()
+    except Exception:
+        out["nvml"] = None
+
+    try:
+        from utils.accel.fluxcore import backend_report
+
+        out["fluxcore"] = backend_report()
+    except Exception as e:
+        out["fluxcore"] = {"error": str(e)}
+
+    csharp = Path(__file__).resolve().parents[1] / "native/csharp/sdx-env/bin/Release/net9.0/sdx-env.exe"
+    if csharp.is_file():
+        try:
+            import subprocess
+
+            proc = subprocess.run([str(csharp)], capture_output=True, text=True, timeout=15)
+            out["csharp_env"] = json.loads(proc.stdout) if proc.returncode == 0 else {"error": proc.stderr}
+        except Exception as e:
+            out["csharp_env"] = {"error": str(e)}
+    else:
+        out["csharp_env"] = None
 
     try:
         from utils.native import native_stack_status

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import time
@@ -21,6 +22,8 @@ from PIL import Image
 from utils.captioning import ImageUnderstanding, download_search_hits, search_reference_images, understand_images
 from utils.modeling.model_paths import repo_root as _sdx_repo_root
 from utils.prompt.rag import merge_facts_into_prompt
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -836,8 +839,9 @@ class ToolRegistry:
                 )
                 self.session["init_image"] = spec.init_image_path
                 self.session["inpaint_mask"] = spec.mask_path
-            except Exception:
-                pass
+            except Exception as exc:
+                # Optional: generation proceeds from the prompt alone, without the composite init.
+                _LOG.warning("dissect_refs: composite init/mask failed (%s: %s)", type(exc).__name__, exc)
         return ToolResult(AgentTool.dissect_refs, ok=True, data={"parts": len(parts), "facts": facts})
 
     def _build_scene_brief(self, **_: Any) -> ToolResult:
@@ -953,8 +957,13 @@ class ToolRegistry:
                 mask_path = Path(getattr(self.ctx, "work_dir", "agentic_run")) / "edit_mask.png"
                 seg.mask.save(mask_path)
                 extra.extend(["--mask", str(mask_path)])
-            except Exception:
-                pass
+            except Exception as exc:
+                # Without the mask this would regenerate the whole image and report success.
+                return ToolResult(
+                    AgentTool.inpaint_edit,
+                    ok=False,
+                    message=f"no mask for region {region!r}: {type(exc).__name__}: {exc}",
+                )
         return self._generate(out_suffix="_inpaint", extra_args=extra)
 
     def _self_correct(self, **_: Any) -> ToolResult:

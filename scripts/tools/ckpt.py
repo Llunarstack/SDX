@@ -36,9 +36,9 @@ def _load_ckpt(path_str: str):
     if not path.exists():
         print(f"Not found: {path}", file=sys.stderr)
         return path, None
-    import torch
+    from utils.modeling.checkpoints import load_checkpoint_file
 
-    return path, torch.load(path, map_location="cpu", weights_only=False)
+    return path, load_checkpoint_file(path)
 
 
 def _info_main(argv: list[str]) -> int:
@@ -78,9 +78,11 @@ def _info_main(argv: list[str]) -> int:
         "beta_schedule",
         "prediction_type",
     )
+    from utils.modeling.checkpoints import config_attr
+
     print("Config:")
     for a in attrs:
-        v = getattr(cfg, a, None)
+        v = config_attr(cfg, a, None)
         if v is not None:
             print(f"  {a}: {v}")
     if ckpt.get("steps") is not None:
@@ -154,14 +156,16 @@ def _export_onnx_main(argv: list[str]) -> int:
     import torch
     from config import get_dit_build_kwargs
     from models import DiT_models_text
+    from utils.modeling.checkpoints import config_attr, hydrate_train_config
 
-    model_fn = DiT_models_text.get(getattr(cfg, "model_name", "DiT-XL/2-Text")) or DiT_models_text["DiT-XL/2-Text"]
+    cfg = hydrate_train_config(cfg)
+    model_fn = DiT_models_text.get(config_attr(cfg, "model_name", "DiT-XL/2-Text")) or DiT_models_text["DiT-XL/2-Text"]
     build_kw = get_dit_build_kwargs(cfg, class_dropout_prob=0.0)
     model = model_fn(**build_kw)
     model.load_state_dict(ckpt.get("ema") or ckpt.get("model"), strict=True)
     model.eval()
 
-    latent_size = getattr(cfg, "image_size", 256) // 8
+    latent_size = int(config_attr(cfg, "image_size", 256)) // 8
     batch = args.batch
     x = torch.randn(batch, int(build_kw.get("in_channels", 4)), latent_size, latent_size)
     t = torch.zeros(batch, dtype=torch.long)
@@ -220,7 +224,9 @@ def _export_safetensors_main(argv: list[str]) -> int:
     if cfg is not None:
         meta = {}
         for key in ("model_name", "image_size", "text_encoder", "vae_model", "num_timesteps", "prediction_type"):
-            v = getattr(cfg, key, None)
+            from utils.modeling.checkpoints import config_attr
+
+            v = config_attr(cfg, key, None)
             if v is not None:
                 meta[key] = v if isinstance(v, (int, float, bool)) else str(v)
         if meta:

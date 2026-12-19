@@ -126,7 +126,7 @@ def test_train_with_references_then_sample_with_lookup(library_dir, tmp_path, ca
     common = ["--model", "AudioDiT-tiny", "--device", "cpu", "--clip-seconds", "0.25", "--ref-seconds", "0.2"]
     assert train_main(["--data-dir", str(library_dir), "--num-refs", "2", "--steps", "3", "--batch", "2",
                        "--context-dim", "0", "--out", str(ckpt), *common]) == 0  # fmt: skip
-    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    state = torch.load(ckpt, map_location="cpu", weights_only=True)
     assert state["num_refs"] == 2 and state["step"] == 3
     capsys.readouterr()
 

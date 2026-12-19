@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -307,6 +308,13 @@ def render_control_passes(
 
 def _write_synthetic_passes(out: Path, size: tuple[int, int]) -> dict[str, Path]:
     """CPU placeholders when Blender is unavailable (for tests / dry pipelines)."""
+    # These are a gradient, a flat normal and a stick figure: anything that feeds them to
+    # ``--control`` conditions on fake geometry, so the substitution must never be silent.
+    warnings.warn(
+        f"Blender passes unavailable: wrote synthetic placeholder controls (not scene geometry) to {out}",
+        RuntimeWarning,
+        stacklevel=3,
+    )
     W, H = size
     passes: dict[str, Path] = {}
     # Depth gradient

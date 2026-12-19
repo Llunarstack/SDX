@@ -485,6 +485,10 @@ def test_control_kwargs_are_batch_shaped(tmp_path) -> None:
     cond: dict = {}
     _control_kwargs(single, m, cond, 3)
     assert cond["control_image"].shape == (3, 3, 16, 16) and cond["control_type"].shape == (3,)
+    bare = SimpleNamespace(model=SimpleNamespace(control_encoder=None))
+    skipped: dict = {}
+    _control_kwargs(single, bare, skipped, 1)
+    assert "control_image" not in skipped
     stacked = SimpleNamespace(
         control_image="", control=[f"{img}:canny:0.7", f"{img}:depth:0.5"], control_type="auto", control_scale=0.85
     )
@@ -1330,6 +1334,76 @@ def test_modulate_text_for_adherence_clones_once():
 # ==================================================================================================
 # test_regional_box_prompting: Tests for Ideogram-style box + prompt regional layout.
 # ==================================================================================================
+
+
+def test_regional_cfg_keeps_each_batch_item():
+    from utils.generation.regional import RegionalCFGPlan, regional_cfg_forward
+
+    class _Echo(torch.nn.Module):
+        def forward(self, x, t, encoder_hidden_states=None, **kwargs):
+            return x
+
+    plan = RegionalCFGPlan(
+        region_masks=torch.ones(1, 1, 4, 4),
+        bg_mask=torch.zeros(1, 1, 4, 4),
+        region_cond_embs=torch.zeros(1, 2, 3),
+    )
+    x = torch.stack([torch.zeros(4, 4, 4), torch.ones(4, 4, 4)])
+    emb = torch.zeros(2, 2, 3)
+    out = regional_cfg_forward(
+        _Echo(),
+        x,
+        torch.tensor([5, 5]),
+        model_kwargs_cond={"encoder_hidden_states": emb},
+        model_kwargs_uncond={"encoder_hidden_states": emb},
+        plan=plan,
+        cfg_scale=1.0,
+    )
+    assert out.shape == x.shape
+    assert torch.equal(out[0], x[0])
+    assert torch.equal(out[1], x[1])
+
+
+def test_creative_rag_passes_facts_and_keeps_negative_additions(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from utils.generation import sample_prompt
+
+    facts_path = tmp_path / "facts.jsonl"
+    facts_path.write_text('{"fact": "brass lamp"}\n', encoding="utf-8")
+    seen: dict[str, object] = {}
+
+    class _Opt:
+        def __init__(self, device="cpu"):
+            pass
+
+        def optimize(self, prompt, **kwargs):
+            seen.update(kwargs)
+            return {"optimized_prompt": prompt + ", warm practical light", "negative_additions": "flat lighting"}
+
+    monkeypatch.setattr("utils.prompt.rag.CreativeRAGOptimizer", _Opt)
+    monkeypatch.setattr("utils.prompt.rag.resolve_semantic_conflicts", lambda prompt: (prompt, []))
+    monkeypatch.setattr("utils.prompt.rag.classify_prompt_intent", lambda prompt: "scene")
+    monkeypatch.setattr(
+        "utils.prompt.rag.load_facts_from_jsonl",
+        lambda path, max_entries=16: ["brass lamp"],
+    )
+    monkeypatch.setattr("utils.prompt.rag.load_facts_from_gen_searcher_json", lambda path, max_entries=16: [])
+    args = SimpleNamespace(
+        creative_rag_level=0.7,
+        creative_rag_image="",
+        creative_rag_images="",
+        creative_rag_resolve_conflicts=True,
+        seed=1,
+        negative_prompt="blur",
+        agentic_facts_json=str(facts_path),
+        agentic_facts_format="jsonl_text",
+        agentic_max_facts=8,
+    )
+    out = sample_prompt._creative_rag(args, "a lamp", "cpu")
+    assert "warm practical light" in out
+    assert seen.get("facts") == ["brass lamp"]
+    assert args.negative_prompt == "blur, flat lighting"
 
 
 def test_parse_box_layout_minimal():

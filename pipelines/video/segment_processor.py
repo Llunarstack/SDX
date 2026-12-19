@@ -621,6 +621,40 @@ def process_segment(
     tl = plan.timeline
     target_frames = frame_count_for_duration(assignment.shot.duration_sec, tl.fps)
 
+    if opts.neural_engine:
+        if ckpt and not dry_run:
+            # VideoDiT denoise lives in neural_sample; do not sample random weights when --ckpt is absent.
+            from pipelines.video.neural_sample import run_neural_segment
+
+            final_frames, neural_meta = run_neural_segment(
+                assignment,
+                plan,
+                wd,
+                ckpt=ckpt,
+                target_frames=target_frames,
+                width=tl.width,
+                height=tl.height,
+                device="cpu",
+                permanent=True,
+            )
+            ops = list(neural_meta.get("ops") or [])
+            ops.append("neural_engine")
+            q = score_segment_quality(
+                final_frames,
+                segment_index=seg_i,
+                min_permanence=opts.min_permanence,
+                min_artifact=opts.min_artifact,
+                min_identity=opts.min_identity,
+                min_extremity=opts.min_extremity,
+                min_physics=opts.min_physics,
+                min_glyph=opts.min_glyph,
+            )
+            if provenance is not None:
+                provenance.add(record_segment_provenance(assignment, operations=ops))
+            return final_frames, q
+        if not ckpt:
+            print("neural video needs --ckpt", file=sys.stderr)
+
     ops: list[str] = []
     clip = assignment.clip
     source_frames: list[Path] = []

@@ -35,6 +35,16 @@ python -m scripts.tools genesis audio-sample [--steps N]
 python -m scripts.tools genesis continuity --frames DIR
 python -m scripts.tools genesis scene-cuts --frames DIR [--thresh F]
 python -m scripts.tools genesis scene-edit --out DIR [--frames 12]
+python -m scripts.tools genesis counterfactual-event --out DIR [--ball red] [--set restitution=0.8]
+python -m scripts.tools genesis lab make --out DIR [--n 40000]
+python -m scripts.tools genesis lab train --data DIR --cond entity|caption --out RUN.pt [--steps 6000] [--seed 0]
+python -m scripts.tools genesis lab eval --runs RUN.pt [RUN.pt ...] --out DIR [--worlds 256] [--noise-seeds 3]
+python -m scripts.tools genesis flow --prompt TEXT --out DIR [--style-dna FILE] [--rag-jsonl FILE] [--ckpt FILE]
+python -m scripts.tools genesis project-undo project.sdx
+python -m scripts.tools genesis backends
+python -m scripts.tools genesis kernelforge [--cuda]
+python -m scripts.tools genesis genome MANIFEST.jsonl
+python -m scripts.tools genesis nexus project.sdx
 """
 
 from __future__ import annotations
@@ -289,12 +299,19 @@ def _mistakes(argv: list[str]) -> int:
 
 
 def _intent(argv: list[str]) -> int:
-    from utils.prompt.creative_intent import plan_intention
+    from utils.prompt.creative_intent import build_intent_graph, plan_intention
 
     p = argparse.ArgumentParser(description="Heuristic artistic intention / emotional DNA plan.")
     p.add_argument("--prompt", required=True)
+    p.add_argument("--negative", default="", help="Negative prompt recorded as a hard restriction on the v1 graph.")
+    p.add_argument("--graph", action="store_true", help="Emit sdx.creative_intent.v1 instead of the v0 sketch.")
     args = p.parse_args(argv)
-    print(json.dumps(plan_intention(args.prompt).to_dict(), indent=2))
+    payload = (
+        build_intent_graph(args.prompt, negative_prompt=args.negative).to_dict()
+        if args.graph
+        else plan_intention(args.prompt).to_dict()
+    )
+    print(json.dumps(payload, indent=2))
     return 0
 
 
@@ -644,12 +661,22 @@ def _scene_cuts(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="Detect hard cuts in a frame directory.")
     p.add_argument("--frames", required=True)
     p.add_argument("--thresh", type=float, default=35.0)
+    p.add_argument("--video", default="", help="Optional video path; PySceneDetect cuts are added when installed")
     args = p.parse_args(argv)
     root = Path(args.frames)
     paths = sorted([p for p in root.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}])
     frames = [Image.open(p) for p in paths]
     cuts = detect_cuts(frames, thresh=args.thresh)
-    print(json.dumps({"frames": [p.name for p in paths], "cuts": [c.to_dict() for c in cuts]}, indent=2))
+    payload = {"frames": [p.name for p in paths], "cuts": [c.to_dict() for c in cuts]}
+    if args.video:
+        try:
+            from scenedetect import ContentDetector, detect
+
+            scenes = detect(args.video, ContentDetector())
+            payload["pyscenedetect"] = [[s[0].get_frames(), s[1].get_frames()] for s in scenes]
+        except Exception as exc:
+            payload["pyscenedetect_error"] = f"{type(exc).__name__}: {exc}"
+    print(json.dumps(payload, indent=2))
     return 0
 
 
@@ -689,6 +716,282 @@ def _scene_edit(argv: list[str]) -> int:
     (args.out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0 if summary["committed"] == args.frames else 1
+
+
+def _counterfactual_event(argv: list[str]) -> int:
+    from fractions import Fraction
+
+    from pipelines.counterfactual_event import CAUSES, demo_world, intervene
+    from pipelines.video.controls import _write_wav
+
+    p = argparse.ArgumentParser(
+        description="Challenge F: drop two balls, change one cause of one ball, and commit the counterfactual "
+        "only if everything it changed lies in that cause's future and nothing else moved."
+    )
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--ball", default="red", help="red (wood, left) or blue (steel, right, dropped later)")
+    p.add_argument("--set", default="restitution=0.8", metavar="CAUSE=VALUE", help=f"one of: {', '.join(CAUSES)}")
+    args = p.parse_args(argv)
+    name, _, raw = args.set.partition("=")
+    try:
+        value = raw if name == "material" else Fraction(raw) if name == "release" else float(raw)
+        report = intervene(demo_world(), args.ball, **{name: value})
+    except (KeyError, ValueError, ZeroDivisionError) as err:
+        p.error(f"--ball {args.ball} --set {args.set}: {err}")
+    args.out.mkdir(parents=True, exist_ok=True)
+    for tag, clip in (("factual", report.factual), ("counterfactual", report.counterfactual)):
+        rgb = [frame.convert("RGB") for frame in clip.frames]
+        ms = round(1000 / clip.timeline.fps)
+        rgb[0].save(args.out / f"{tag}.gif", save_all=True, append_images=rgb[1:], duration=ms, loop=0)
+        _write_wav(args.out / f"{tag}.wav", clip.mix().T, sr=clip.camera.sample_rate)
+    checks = report.checks
+    summary = {
+        "status": report.transaction.status,
+        "edit": {args.ball: {name: raw}},
+        "failed_checks": [k for k, c in checks.items() if not c["ok"]],
+        "changed_events": len(checks["other_events_unchanged"]["changed"]),
+        "first_changed_frame": checks["frames_causal"]["first_changed_frame"],
+        "first_changed_sample": checks["mix_causal"]["first_changed_sample"],
+        "pixels_changed_outside_footprint": checks["rest_of_scene_unchanged"]["pixels_changed_outside_footprint"],
+        "out": str(args.out),
+    }
+    timelines = {
+        "factual": report.factual.timeline.to_dict(),
+        "counterfactual": report.counterfactual.timeline.to_dict(),
+    }
+    full = {**summary, "transaction": report.transaction.to_dict(), "timelines": timelines}
+    (args.out / "report.json").write_text(json.dumps(full, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0 if report.ok else 1
+
+
+def _lab(argv: list[str]) -> int:
+    import time
+
+    import numpy as np
+    from PIL import Image
+    from pipelines import genesis_lab as lab
+
+    p = argparse.ArgumentParser(
+        prog="genesis lab",
+        description="Genesis toy experiment (docs/genesis/GENESIS_POC.md): does conditioning on persistent entity "
+        "tokens beat the same facts as a flat caption at preserving, editing and re-viewing a scene?",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    mk = sub.add_parser("make", help="render the training set to OUT/train.npz")
+    mk.add_argument("--out", required=True, type=Path)
+    mk.add_argument("--n", type=int, default=40_000)
+    mk.add_argument("--seed", type=int, default=0)
+    mk.add_argument("--workers", type=int, default=4)
+    tr = sub.add_parser("train", help="train one conditioning on DATA/train.npz")
+    tr.add_argument("--data", required=True, type=Path)
+    tr.add_argument("--cond", required=True, choices=lab.CONDITIONINGS)
+    tr.add_argument("--out", required=True, type=Path, help="checkpoint path")
+    tr.add_argument("--steps", type=int, default=6000)
+    tr.add_argument("--batch", type=int, default=128)
+    tr.add_argument("--lr", type=float, default=3e-4)
+    tr.add_argument("--seed", type=int, default=0)
+    tr.add_argument("--width", type=int, default=256)
+    tr.add_argument("--depth", type=int, default=8)
+    tr.add_argument("--device", default="cuda")
+    tr.add_argument("--max-minutes", type=float, default=25.0)
+    ev = sub.add_parser("eval", help="score checkpoints on held-out paired interventions")
+    ev.add_argument("--runs", required=True, nargs="+", type=Path)
+    ev.add_argument("--out", required=True, type=Path, help="report directory")
+    ev.add_argument("--worlds", type=int, default=256)
+    ev.add_argument("--noise-seeds", type=int, default=3)
+    ev.add_argument("--steps", type=int, default=32)
+    ev.add_argument("--device", default="cuda")
+    args = p.parse_args(argv)
+
+    if args.cmd == "make":
+        if args.n < 1 or args.workers < 1:
+            p.error("--n and --workers must be at least 1")
+        start = time.perf_counter()
+        arrays = lab.make_train(args.n, args.seed, workers=args.workers)
+        args.out.mkdir(parents=True, exist_ok=True)
+        np.savez(args.out / "train.npz", **arrays)
+        took = round(time.perf_counter() - start, 1)
+        print(json.dumps({"scenes": args.n, "seed": args.seed, "seconds": took, "out": str(args.out / "train.npz")}))
+        return 0
+
+    if args.cmd == "train":
+        try:
+            summary = lab.train(
+                args.data,
+                args.cond,
+                args.out,
+                steps=args.steps,
+                batch=args.batch,
+                lr=args.lr,
+                seed=args.seed,
+                width=args.width,
+                depth=args.depth,
+                device=args.device,
+                max_minutes=args.max_minutes,
+            )
+        except ValueError as err:
+            p.error(str(err))
+        print(
+            json.dumps(
+                {k: v for k, v in summary.items() if k != "loss_curve"} | {"last_loss": summary["loss_curve"][-1:]}
+            )
+        )
+        return 0 if summary["steps_done"] == args.steps else 1
+
+    if min(args.worlds, args.noise_seeds, args.steps) < 1:
+        p.error("--worlds, --noise-seeds and --steps must be at least 1")
+    items = lab.eval_set(args.worlds)
+    empty = lab.empty_floor_psnr(items)
+    runs, by_mode, samples = [], {m: [] for m in lab.CONDITIONINGS}, {}
+    for path in args.runs:
+        model, summary = lab.load(path, args.device)
+        stats, images = lab.evaluate(model, items, noise_seeds=args.noise_seeds, steps=args.steps, device=args.device)
+        mode = summary["config"]["mode"]
+        runs.append(
+            {"run": str(path), "train": {k: v for k, v in summary.items() if k != "loss_curve"}, "metrics": stats}
+        )
+        by_mode[mode].append({k: v["mean"] for k, v in stats.items()})
+        samples.setdefault(mode, images)  # first run of each conditioning
+    spread = {
+        mode: {
+            k: {f: float(fn([m[k] for m in ms])) for f, fn in (("mean", np.mean), ("min", np.min), ("max", np.max))}
+            for k in ms[0]
+        }
+        for mode, ms in by_mode.items()
+        if ms
+    }
+    report = {"worlds": args.worlds, "noise_seeds": args.noise_seeds, "sampler_steps": args.steps, "by_mode": spread}
+    if all(by_mode.values()):
+        report["verdict"] = lab.verdict(by_mode, empty)
+    report["runs"] = runs
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    rows = []  # per world: ground truth (base, color, move, view), then each conditioning's samples
+    for w in range(min(6, len(items))):
+        rows.append(np.concatenate([items[w][c][2].image for c in lab.CONDITIONS], 1))
+        rows += [np.concatenate(list(imgs[w]), 1) for imgs in samples.values()]
+    Image.fromarray(np.concatenate(rows, 0)).save(args.out / "samples.png")
+    print(json.dumps(report.get("verdict", {"note": "verdict needs at least one run of each conditioning"}), indent=2))
+    return 0
+
+
+def _flow(argv: list[str]) -> int:
+    from utils.world.workflow import run_flow
+
+    p = argparse.ArgumentParser(
+        description="Run the typed SDX Flow over intent, style, retrieval and optional sampling."
+    )
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--negative", default="")
+    p.add_argument("--out", required=True)
+    p.add_argument("--style-dna", default="")
+    p.add_argument("--rag-jsonl", default="")
+    p.add_argument("--ckpt", default="", help="Local checkpoint. Omit to stop at needs-weights without sampling.")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--retries", type=int, default=1)
+    args = p.parse_args(argv)
+    run = run_flow(
+        args.prompt,
+        out_dir=args.out,
+        negative=args.negative,
+        style_dna=args.style_dna,
+        rag_jsonl=args.rag_jsonl,
+        ckpt=args.ckpt,
+        seed=args.seed,
+        retries=args.retries,
+    )
+    print(json.dumps(run.to_dict(), indent=2))
+    failed = [n.id for n in run.nodes if n.status in {"failed", "blocked"}]
+    return 1 if failed else 0
+
+
+def _project_undo(argv: list[str]) -> int:
+    from utils.world.project import load_project, undo_project
+
+    p = argparse.ArgumentParser(description="Restore the latest .sdx history snapshot.")
+    p.add_argument("project")
+    args = p.parse_args(argv)
+    root = undo_project(args.project)
+    proj = load_project(root)
+    print(json.dumps({"root": str(root), "prompt": proj.prompt, "seed": proj.seed}, indent=2))
+    return 0
+
+
+def _backends(argv: list[str]) -> int:
+    from utils.accel.fluxcore import backend_report
+
+    argparse.ArgumentParser(description="Print FluxCore backend availability.").parse_args(argv)
+    print(json.dumps(backend_report(), indent=2))
+    return 0
+
+
+def _kernelforge(argv: list[str]) -> int:
+    from utils.accel.kernelforge import verify_kernels
+
+    p = argparse.ArgumentParser(description="Check optional kernels against the Torch/NumPy reference.")
+    p.add_argument("--cuda", action="store_true")
+    args = p.parse_args(argv)
+    print(json.dumps(verify_kernels(cuda=bool(args.cuda)), indent=2))
+    return 0
+
+
+def _memflow(argv: list[str]) -> int:
+    from utils.accel.memflow import memory_report
+
+    argparse.ArgumentParser(description="Print the current PyTorch memory snapshot.").parse_args(argv)
+    print(json.dumps(memory_report(), indent=2))
+    return 0
+
+
+def _ecocompute(argv: list[str]) -> int:
+    from utils.accel.ecocompute import energy_snapshot
+
+    argparse.ArgumentParser(description="Print one NVML power and utilization sample.").parse_args(argv)
+    print(json.dumps(energy_snapshot(), indent=2))
+    return 0
+
+
+def _genome(argv: list[str]) -> int:
+    from data.datagenome import caption_genome
+
+    p = argparse.ArgumentParser(description="Count caption tokens in a JSONL manifest.")
+    p.add_argument("jsonl", type=Path)
+    args = p.parse_args(argv)
+    print(json.dumps(caption_genome(args.jsonl), indent=2))
+    return 0
+
+
+def _hardmine(argv: list[str]) -> int:
+    from data.hardmine import rank_hard_examples
+
+    p = argparse.ArgumentParser(description="Rank manifest rows by missing captions or low weight.")
+    p.add_argument("jsonl", type=Path)
+    p.add_argument("--limit", type=int, default=20)
+    args = p.parse_args(argv)
+    print(json.dumps(rank_hard_examples(args.jsonl, limit=args.limit), indent=2))
+    return 0
+
+
+def _latent_store(argv: list[str]) -> int:
+    from data.latentstore import store_array
+
+    p = argparse.ArgumentParser(description="Write optional Zarr/LMDB/Zstandard/LZ4 copies of an array file.")
+    p.add_argument("src", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    args = p.parse_args(argv)
+    print(json.dumps(store_array(args.src, args.out), indent=2))
+    return 0
+
+
+def _nexus(argv: list[str]) -> int:
+    from utils.world.nexus import nexus_document
+
+    p = argparse.ArgumentParser(description="Print the shared Nexus view of a .sdx project.")
+    p.add_argument("project")
+    args = p.parse_args(argv)
+    print(json.dumps(nexus_document(args.project), indent=2))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -748,6 +1051,21 @@ def main(argv: list[str] | None = None) -> int:
         "scene_cuts": _scene_cuts,
         "scene-edit": _scene_edit,
         "scene_edit": _scene_edit,
+        "counterfactual-event": _counterfactual_event,
+        "counterfactual_event": _counterfactual_event,
+        "lab": _lab,
+        "flow": _flow,
+        "project-undo": _project_undo,
+        "project_undo": _project_undo,
+        "backends": _backends,
+        "kernelforge": _kernelforge,
+        "memflow": _memflow,
+        "ecocompute": _ecocompute,
+        "genome": _genome,
+        "hardmine": _hardmine,
+        "latent-store": _latent_store,
+        "latent_store": _latent_store,
+        "nexus": _nexus,
     }
     if cmd not in dispatch:
         print(f"unknown genesis subcommand: {cmd}", file=sys.stderr)

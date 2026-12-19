@@ -185,10 +185,34 @@ def integrated_loudness(x: np.ndarray, sr: int) -> tuple[float | None, int]:
 def _frame_db(x: np.ndarray, sr: int) -> tuple[np.ndarray, int, int]:
     """Frame level in dBFS via a cumulative sum (no frame matrix, so long files stay cheap)."""
     win, hop = max(1, round(FRAME_S * sr)), max(1, round(HOP_S * sr))
-    cs = np.concatenate([[0.0], np.cumsum(x * x)])
-    starts = np.arange(0, max(len(x) - win, 0) + 1, hop)
-    ends = np.minimum(starts + win, len(x))
-    return _pow_db((cs[ends] - cs[starts]) / (ends - starts)), win, hop
+    energy = _frame_energy(np.ascontiguousarray(x, dtype=np.float64), win, hop)
+    return _pow_db(energy), win, hop
+
+
+def _frame_energy(x: np.ndarray, win: int, hop: int) -> np.ndarray:
+    try:
+        from numba import njit
+
+        @njit(cache=True)
+        def _kernel(samples, width, step):
+            n = samples.shape[0]
+            count = 0 if n < width else (n - width) // step + 1
+            out = np.empty(count, dtype=np.float64)
+            for i in range(count):
+                start = i * step
+                acc = 0.0
+                for j in range(width):
+                    v = samples[start + j]
+                    acc += v * v
+                out[i] = acc / width
+            return out
+
+        return _kernel(x, win, hop)
+    except Exception:
+        cs = np.concatenate([[0.0], np.cumsum(x * x)])
+        starts = np.arange(0, max(len(x) - win, 0) + 1, hop)
+        ends = np.minimum(starts + win, len(x))
+        return (cs[ends] - cs[starts]) / (ends - starts)
 
 
 def detect_onsets(x: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
@@ -363,6 +387,20 @@ def audit_file(path: str | Path, root: str | Path | None = None) -> dict[str, An
         rms_dbfs=_r(_pow_db(float(np.mean(x * x)))),
         loudness_lufs=_r(loud_lufs),
     )
+    try:
+        import pyloudnorm as pyln
+
+        meter = pyln.Meter(sr)
+        row["loudness_lufs_pyloudnorm"] = _r(float(meter.integrated_loudness(x)))
+    except Exception:
+        pass
+    try:
+        import librosa
+
+        centroid = librosa.feature.spectral_centroid(y=mono.astype(np.float32), sr=sr)
+        row["spectral_centroid_hz"] = _r(float(np.mean(centroid)))
+    except Exception:
+        pass
     conf = row["confidence"]
     conf["loudness_lufs"] = _conf(1.0 if blocks >= 10 else 0.5 + 0.05 * blocks)
     conf["clipping"] = _conf(0.4 + 0.2 * runs if runs else (1.0 if peak < CLIP_LEVEL else 0.7))
@@ -446,11 +484,11 @@ def find_audio(root: str | Path) -> list[Path]:
 def audit_dir(root: str | Path, progress: Callable[[int, int], None] | None = None) -> list[dict[str, Any]]:
     """Genome rows for every audio file under ``root`` (sorted by path), duplicate groups included."""
     files = find_audio(root)
-    rows = []
-    for k, p in enumerate(files, 1):
-        rows.append(audit_file(p, root))
-        if progress and (k % 100 == 0 or k == len(files)):
-            progress(k, len(files))
+    from data.datastream import prefetch_map
+
+    rows = prefetch_map(lambda p: audit_file(p, root), files, workers=2)
+    if progress:
+        progress(len(files), len(files))
     group_duplicates(rows)
     return rows
 

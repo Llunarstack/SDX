@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import subprocess
 import sys
 from collections import Counter
@@ -15,18 +16,33 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+_LOG = logging.getLogger(__name__)
+
 
 def iter_manifest_rows(path: Path) -> Iterator[dict]:
-    """Stream JSONL rows, skipping blank and malformed lines."""
+    """Stream JSONL object rows, skipping blank lines.
+
+    Malformed lines (bad JSON, or JSON that is not an object) are skipped and counted; one warning
+    with the count and the first bad line number is logged after the file has been read, so a
+    damaged manifest no longer shrinks a dataset silently.
+    """
+    bad, first_bad = 0, 0
     with Path(path).open(encoding="utf-8", errors="ignore") as f:
-        for line in f:
+        for lineno, line in enumerate(f, start=1):
             line = line.strip()
             if not line:
                 continue
             try:
-                yield json.loads(line)
+                row = json.loads(line)
             except json.JSONDecodeError:
+                row = None
+            if not isinstance(row, dict):
+                bad += 1
+                first_bad = first_bad or lineno
                 continue
+            yield row
+    if bad:
+        _LOG.warning("%s: skipped %d malformed JSONL line(s) (first at line %d)", path, bad, first_bad)
 
 
 def read_manifest_rows(path: Path) -> list[dict]:
@@ -115,8 +131,78 @@ def manifest_row_text(row: dict) -> str:
     return ", ".join(p for p in parts if p)
 
 
+def _caption_percentiles(cap_lens: list[int]) -> dict[str, int]:
+    if not cap_lens:
+        return {}
+    cap_lens = sorted(cap_lens)
+
+    def pct(q: float) -> int:
+        return cap_lens[min(len(cap_lens) - 1, int((len(cap_lens) - 1) * q + 0.5))]  # round half up, as in Rust stats
+
+    return {"min": cap_lens[0], "p50": pct(0.5), "p90": pct(0.9), "p99": pct(0.99), "max": cap_lens[-1]}
+
+
+def _digest_jsonl_polars(path: Path, *, max_key_samples: int) -> dict[str, Any] | None:
+    """Polars NDJSON digest. ``None`` means the Python reader should count parse errors."""
+    try:
+        import polars as pl
+    except ImportError:
+        return None
+    try:
+        frame = pl.read_ndjson(path)
+    except Exception:
+        return None
+    rows = frame.to_dicts()
+    key_counts: Counter[str] = Counter()
+    cap_lens: list[int] = []
+    sample_paths: list[str] = []
+    has_image = has_caption = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        # Polars fills missing JSON keys with null; count only keys that were present.
+        key_counts.update(k for k, v in row.items() if v is not None)
+        ip = first_str(row, ("image_path", "path", "image"))
+        if ip:
+            has_image += 1
+            if len(sample_paths) < 3:
+                sample_paths.append(ip[:120])
+        cap = first_str(row, ("caption", "text", "prompt"))
+        if cap:
+            has_caption += 1
+            cap_lens.append(len(cap))
+    return {
+        "path": str(path.resolve()),
+        "lines_read": len(rows),
+        "json_parse_errors": 0,
+        "rows_with_image_field": has_image,
+        "rows_with_caption_like": has_caption,
+        "caption_len_chars": _caption_percentiles(cap_lens),
+        "distinct_keys_top": [k for k, _ in key_counts.most_common(max_key_samples)],
+        "sample_image_paths": sample_paths,
+    }
+
+
+def duckdb_caption_count(path: Path) -> int | None:
+    """Row count via DuckDB when installed and the JSONL is readable; otherwise ``None``."""
+    try:
+        import duckdb
+    except ImportError:
+        return None
+    try:
+        con = duckdb.connect(database=":memory:")
+        n = con.execute("SELECT count(*) FROM read_json_auto(?, format='newline_delimited')", [str(path)]).fetchone()
+        con.close()
+        return int(n[0]) if n else None
+    except Exception:
+        return None
+
+
 def digest_jsonl(path: Path, *, max_key_samples: int = 12) -> dict[str, Any]:
     """Row / key / image / caption counts, JSON parse errors and caption-length percentiles."""
+    accelerated = _digest_jsonl_polars(path, max_key_samples=max_key_samples)
+    if accelerated is not None:
+        return accelerated
     n = parse_errors = has_image = has_caption = 0
     key_counts: Counter[str] = Counter()
     cap_lens: list[int] = []
@@ -145,22 +231,13 @@ def digest_jsonl(path: Path, *, max_key_samples: int = 12) -> dict[str, Any]:
             if cap:
                 has_caption += 1
                 cap_lens.append(len(cap))
-    cap_lens.sort()
-
-    def pct(q: float) -> int:
-        return cap_lens[min(len(cap_lens) - 1, int((len(cap_lens) - 1) * q + 0.5))]  # round half up, as in Rust stats
-
     return {
         "path": str(path.resolve()),
         "lines_read": n,
         "json_parse_errors": parse_errors,
         "rows_with_image_field": has_image,
         "rows_with_caption_like": has_caption,
-        "caption_len_chars": (
-            {"min": cap_lens[0], "p50": pct(0.5), "p90": pct(0.9), "p99": pct(0.99), "max": cap_lens[-1]}
-            if cap_lens
-            else {}
-        ),
+        "caption_len_chars": _caption_percentiles(cap_lens),
         "distinct_keys_top": [k for k, _ in key_counts.most_common(max_key_samples)],
         "sample_image_paths": sample_paths,
     }
@@ -195,6 +272,9 @@ def main() -> int:
         return 1
 
     d = digest_jsonl(path)
+    duck_n = duckdb_caption_count(path)
+    if duck_n is not None:
+        d["duckdb_rows"] = duck_n
     if args.rust_stats:
         d["rust_stats_stdout"] = try_rust_stats(path)
     if args.json_out:

@@ -544,6 +544,30 @@ def load_box_layout(args: Any, prompt: str) -> str:
     return prompt
 
 
+def _expand_dynamic_prompts(args: Any, prompt: str) -> str:
+    """``{a|b}`` choices and ``--wildcards-dir`` ``__name__`` wildcards in the prompt and negative, drawn from
+    ``--seed`` so a seed reproduces its prompt. Runs before every minor-guard check, which then reads the expanded
+    text; ``args._dynamic_prompt`` records template and result for the run report."""
+    from utils.prompt.wildcards import expand_dynamic_prompt
+
+    seed = int(getattr(args, "seed", 0) or 0)
+    wildcards = str(getattr(args, "wildcards_dir", "") or "").strip() or None
+    negative = str(getattr(args, "negative_prompt", "") or "")
+    try:
+        out = expand_dynamic_prompt(prompt, seed, wildcards, stream="prompt")
+        out_negative = expand_dynamic_prompt(negative, seed, wildcards, stream="negative")
+    except ValueError as e:
+        raise SystemExit(f"Dynamic prompt: {e}") from None
+    if (out, out_negative) != (prompt, negative):
+        args._dynamic_prompt = {"template": prompt, "prompt": out}
+        print(f"Dynamic prompt: {out}")
+    if out_negative != negative:
+        args._dynamic_prompt.update(negative_template=negative, negative_prompt=out_negative)
+        args.negative_prompt = out_negative
+        print(f"Dynamic negative: {out_negative}")
+    return out
+
+
 def compose_user_prompt(args: Any, parser: Any) -> None:
     """Build the user's prompt from --prompt / --prompt-file / --tags / --lora-trigger / layouts; screen it."""
     has_tags = bool(getattr(args, "tags", "").strip() or getattr(args, "tags_file", "").strip())
@@ -567,6 +591,7 @@ def compose_user_prompt(args: Any, parser: Any) -> None:
             prompt = pf_path.read_text(encoding="utf-8", errors="ignore").strip()
             if not prompt:
                 print(f"Warning: --prompt-file is empty: {pf_path}", file=sys.stderr)
+    prompt = _expand_dynamic_prompts(args, prompt)
     args._raw_prompt_before_compose = prompt
     tags = [t.strip() for t in (getattr(args, "tags", "") or "").split(",") if t.strip()]
     if getattr(args, "tags_file", "").strip():
@@ -785,10 +810,51 @@ def _style_packs(args: Any) -> list[str]:
     return packs
 
 
+def _apply_intent_and_style(args: Any) -> None:
+    """Consume --apply-intent / --write-intent / --intent-json and --style-dna as prompt text."""
+    graph = getattr(args, "_intent_graph", None)
+    wants_intent = bool(
+        getattr(args, "apply_intent", False)
+        or str(getattr(args, "write_intent", "") or "").strip()
+        or str(getattr(args, "intent_json", "") or "").strip()
+    )
+    if wants_intent:
+        from utils.prompt.creative_intent import apply_intent_graph, build_intent_graph, load_intent_graph
+
+        if graph is None:
+            intent_json = str(getattr(args, "intent_json", "") or "").strip()
+            graph = (
+                load_intent_graph(intent_json)
+                if intent_json
+                else build_intent_graph(
+                    str(getattr(args, "prompt", "") or ""),
+                    negative_prompt=str(getattr(args, "negative_prompt", "") or ""),
+                )
+            )
+        prompt, negative = apply_intent_graph(
+            str(getattr(args, "prompt", "") or ""),
+            str(getattr(args, "negative_prompt", "") or ""),
+            graph,
+        )
+        args.prompt = prompt
+        args.negative_prompt = negative
+        print("Intent: applied Creative Intent Graph to the prompt.", file=sys.stderr)
+    style_path = str(getattr(args, "style_dna", "") or "").strip()
+    if style_path:
+        from utils.prompt.style_dna import attributes_to_prompt_hints, load_sdxstyle
+
+        hints = attributes_to_prompt_hints(load_sdxstyle(style_path))
+        if hints:
+            base = str(getattr(args, "prompt", "") or "").strip()
+            args.prompt = f"{base}, {hints}" if base else hints
+            print(f"Style DNA: {hints}", file=sys.stderr)
+
+
 def build_prompt_plan(args: Any, m: Any, extras: PromptExtras) -> PromptPlan:
     """Feature, enrichment and prompt-stack passes; returns the text the encoders see."""
 
     apply_sample_feature_prompt_phase(args, steps=int(getattr(args, "steps", 50) or 50))
+    _apply_intent_and_style(args)
     if bool(getattr(args, "apply_user_taste", False)):
         from utils.generation.planners import apply_taste_to_prompts, load_user_taste
 
@@ -994,6 +1060,37 @@ def _agentic_facts(args: Any, prompt: str) -> str:
         return prompt
 
 
+def _creative_rag_facts(args: Any) -> list[str] | None:
+    """Facts already loaded for agentic grounding, reused as Creative RAG evidence."""
+    facts: list[str] = []
+    try:
+        from utils.prompt.rag import load_facts_from_gen_searcher_json, load_facts_from_jsonl
+
+        facts_path = str(getattr(args, "agentic_facts_json", "") or "").strip()
+        if facts_path:
+            mode = str(getattr(args, "agentic_facts_format", "auto") or "auto").lower().strip()
+            max_facts = max(1, int(getattr(args, "agentic_max_facts", 16) or 16))
+            if mode in ("auto", "gen_searcher"):
+                facts.extend(str(item) for item in load_facts_from_gen_searcher_json(facts_path, max_entries=max_facts))
+            if not facts and mode in ("auto", "jsonl_text"):
+                facts.extend(str(item) for item in load_facts_from_jsonl(facts_path, max_entries=max_facts))
+        local_rag = str(getattr(args, "local_rag_jsonl", "") or "").strip()
+        if local_rag:
+            from utils.prompt.rag import retrieve_facts_for_query_local
+
+            top_k = max(1, int(getattr(args, "local_rag_top_k", 8) or 8))
+            facts.extend(
+                str(item)
+                for item in retrieve_facts_for_query_local(
+                    str(getattr(args, "prompt", "") or ""), local_rag, top_k=top_k
+                )
+            )
+        return facts or None
+    except Exception as e:
+        print(f"Creative RAG facts skipped: {e}", file=sys.stderr)
+        return None
+
+
 def _creative_rag(args: Any, prompt: str, device: Any) -> str:
     """Semantic conflict resolution plus intent-aware enrichment (moondream2 / Qwen2.5 when available)."""
     try:
@@ -1019,9 +1116,11 @@ def _creative_rag(args: Any, prompt: str, device: Any) -> str:
                 f"Creative RAG: reference images={len(refs)} (facts/dissection up to 16; moondream up to 8)",
                 file=sys.stderr,
             )
+        facts = _creative_rag_facts(args)
         result = CreativeRAGOptimizer(device=str(device)).optimize(
             prompt,
             reference_image_paths=refs or None,
+            facts=facts,
             creativity_level=level,
             optimization_level="balanced",
             seed=int(getattr(args, "seed", 42)),
@@ -1037,6 +1136,10 @@ def _creative_rag(args: Any, prompt: str, device: Any) -> str:
                 file=sys.stderr,
             )
             prompt = enriched
+        neg_add = str(result.get("negative_additions") or "").strip()
+        if neg_add:
+            base_neg = str(getattr(args, "negative_prompt", "") or "").strip()
+            args.negative_prompt = f"{base_neg}, {neg_add}" if base_neg else neg_add
     except Exception as e:
         print(f"Creative RAG failed (non-fatal): {e}", file=sys.stderr)
     return prompt

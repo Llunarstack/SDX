@@ -458,6 +458,7 @@ def learning_checks(rig: Rig, work: Path, *, overfit_steps: int, overfit_drop: f
     """forward_backward, finite, overfit, checkpoint_roundtrip, resume, sampling on the rig."""
     import torch
     from utils.modeling.checkpoints import atomic_torch_save, load_checkpoint_file, set_rng_state
+    from utils.runtime import to_plain_dict
 
     from training.loop import load_dit_weights, restore_trainer_state, trainer_state
 
@@ -508,7 +509,7 @@ def learning_checks(rig: Rig, work: Path, *, overfit_steps: int, overfit_drop: f
         return {
             "model": m.state_dict(),
             "ema": e.state_dict(),
-            "config": rig.cfg,
+            "config": to_plain_dict(rig.cfg),
             **trainer_state(o, sc, steps=step, steps_per_epoch=1),
         }
 

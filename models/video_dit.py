@@ -7,7 +7,8 @@ Instead of full 3D attention over every (frame, position) pair, O((T*N)^2), each
 
 which is O(T*N^2 + N*T^2). Timestep and optional text/context enter through adaLN-Zero; a sequence context is
 also cross-attended after every block. ``causal_temporal`` restricts each frame to past frames for autoregressive /
-streaming generation.
+streaming generation. The timestep may differ per frame (``t`` of shape ``(B, T)``, as in diffusion forcing, Chen
+et al. 2024): frames given at timestep 0 are context, which is how ``extend_video_latents`` continues a clip.
 
 Every attention is :class:`Attention`: ``F.scaled_dot_product_attention`` (flash / memory-efficient kernels) with
 QK-norm. Frame order comes from a fixed additive sin/cos table, or with ``temporal_rope=True`` from rotary
@@ -32,6 +33,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from .dit import sincos_pos_table, timestep_embedding
+from .triton_ops import GELU, LayerNorm, RMSNorm, SiLU
 
 ARCH_VERSION = 2
 """Bumped whenever parameter names or their meaning change, so a stale checkpoint fails loudly instead of loading
@@ -51,7 +53,7 @@ def check_arch(state: dict, source: str = "checkpoint") -> dict:
 
 
 def _modulate(x: Tensor, shift: Tensor, scale: Tensor) -> Tensor:
-    # x: (B, T, N, D); shift/scale: (B, 1, 1, D)
+    # x: (B, T, N, D); shift/scale: (B, 1 or T, 1, D)
     return x * (1.0 + scale) + shift
 
 
@@ -86,8 +88,8 @@ class Attention(nn.Module):
         self.qkv = None if cross else nn.Linear(dim, 3 * dim)
         self.q = nn.Linear(dim, dim) if cross else None
         self.kv = nn.Linear(dim, 2 * dim) if cross else None
-        self.q_norm = nn.RMSNorm(head_dim, eps=1e-6)
-        self.k_norm = nn.RMSNorm(head_dim, eps=1e-6)
+        self.q_norm = RMSNorm(head_dim, eps=1e-6)
+        self.k_norm = RMSNorm(head_dim, eps=1e-6)
         self.proj = nn.Linear(dim, dim)
 
     def forward(
@@ -119,13 +121,13 @@ class FactorizedSpatioTemporalBlock(nn.Module):
 
     def __init__(self, dim: int, num_heads: int = 8, mlp_ratio: float = 4.0) -> None:
         super().__init__()
-        self.norm_s = nn.LayerNorm(dim, elementwise_affine=False)
-        self.norm_t = nn.LayerNorm(dim, elementwise_affine=False)
-        self.norm_m = nn.LayerNorm(dim, elementwise_affine=False)
+        self.norm_s = LayerNorm(dim, elementwise_affine=False)
+        self.norm_t = LayerNorm(dim, elementwise_affine=False)
+        self.norm_m = LayerNorm(dim, elementwise_affine=False)
         self.spatial_attn = Attention(dim, num_heads)
         self.temporal_attn = Attention(dim, num_heads)
         hidden = int(dim * mlp_ratio)
-        self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        self.mlp = nn.Sequential(nn.Linear(dim, hidden), GELU(), nn.Linear(hidden, dim))
         # adaLN-Zero: 3 sublayers x (shift, scale, gate) = 9 modulation vectors; zero init = identity block.
         self.ada = nn.Linear(dim, 9 * dim)
         nn.init.zeros_(self.ada.weight)
@@ -140,8 +142,9 @@ class FactorizedSpatioTemporalBlock(nn.Module):
         rope: tuple[Tensor, Tensor] | None = None,
     ) -> Tensor:
         b, t, n, d = x.shape
-        mods = self.ada(cond).view(b, 9, 1, 1, d)
-        sh_s, sc_s, g_s, sh_t, sc_t, g_t, sh_m, sc_m, g_m = mods.unbind(dim=1)
+        # cond (B, D) or per-frame (B, 1 or T, D) -> nine (B, 1 or T, 1, D) modulations.
+        mods = self.ada(cond).view(b, -1, 9, 1, d)
+        sh_s, sc_s, g_s, sh_t, sc_t, g_t, sh_m, sc_m, g_m = mods.unbind(dim=2)
 
         # Spatial: attend within each frame (over N tokens).
         h = self.spatial_attn(_modulate(self.norm_s(x), sh_s, sc_s).reshape(b * t, n, d))
@@ -181,13 +184,13 @@ class VideoDiT(nn.Module):
         self.temporal_rope = bool(temporal_rope)
         self.grad_checkpointing = False  # runtime switch, not part of the weights
         self.patch_embed = nn.Conv2d(in_channels, dim, patch_size, stride=patch_size)
-        self.t_embed = nn.Sequential(nn.Linear(dim, dim), nn.SiLU(), nn.Linear(dim, dim))
+        self.t_embed = nn.Sequential(nn.Linear(dim, dim), SiLU(), nn.Linear(dim, dim))
         self.context_proj = nn.Linear(context_dim, dim) if context_dim else None
         # Cross-attention to (B, L, context_dim) sequences; a pooled (B, context_dim) context only shifts ``cond``.
         self.context_cross = Attention(dim, num_heads, cross=True) if context_dim else None
-        self.context_norm = nn.LayerNorm(dim) if context_dim else None
+        self.context_norm = LayerNorm(dim) if context_dim else None
         self.blocks = nn.ModuleList([FactorizedSpatioTemporalBlock(dim, num_heads) for _ in range(depth)])
-        self.norm_out = nn.LayerNorm(dim, elementwise_affine=False)
+        self.norm_out = LayerNorm(dim, elementwise_affine=False)
         self.ada_out = nn.Linear(dim, 2 * dim)
         nn.init.zeros_(self.ada_out.weight)
         nn.init.zeros_(self.ada_out.bias)
@@ -200,11 +203,13 @@ class VideoDiT(nn.Module):
         return {"temporal_rope": self.temporal_rope}
 
     def _embed(self, x: Tensor, t: Tensor, context: Tensor | None, first_frame_latent: Tensor | None):
-        """Patch tokens ``(B, T, N, D)`` with positions, conditioning ``(B, D)``, context tokens (or None), grid,
-        and the temporal RoPE tables (or None)."""
+        """Patch tokens ``(B, T, N, D)`` with positions, conditioning ``(B, 1 or T, D)``, context tokens (or None),
+        grid, and the temporal RoPE tables (or None)."""
         b, c, frames, h, w = x.shape
         if frames < 1 or min(h, w) < 1 or h % self.patch_size or w % self.patch_size:
             raise ValueError(f"Expected nonempty frames with height and width divisible by {self.patch_size}")
+        if t.shape not in ((b,), (b, frames)):
+            raise ValueError(f"Expected t of shape ({b},) or ({b}, {frames}), got {tuple(t.shape)}")
         if first_frame_latent is not None:
             x = x.clone()
             x[:, :, 0] = first_frame_latent
@@ -221,14 +226,15 @@ class VideoDiT(nn.Module):
             tokens = (
                 tokens + timestep_embedding(torch.arange(frames, device=x.device), d).to(tokens.dtype)[None, :, None]
             )
-        cond = self.t_embed(timestep_embedding(t, d))
+        # (B,) shares one noise level across the clip; (B, T) gives every frame its own.
+        cond = self.t_embed(timestep_embedding(t, d)).view(b, -1, d)
         ctx_tokens = None
         if context is not None and self.context_proj is not None:
             pooled = context
             if context.ndim == 3:
                 pooled = context.mean(dim=1)
                 ctx_tokens = self.context_proj(context)
-            cond = cond + self.context_proj(pooled)
+            cond = cond + self.context_proj(pooled)[:, None]
         return tokens, cond, ctx_tokens, (hp, wp), rope
 
     def _attend_context(self, tokens: Tensor, ctx_tokens: Tensor | None) -> Tensor:
@@ -253,7 +259,7 @@ class VideoDiT(nn.Module):
     def _unpatchify(self, tokens: Tensor, cond: Tensor, hp: int, wp: int) -> Tensor:
         b, frames, _, d = tokens.shape
         p, c = self.patch_size, self.in_channels
-        sh, sc = self.ada_out(cond).view(b, 2, 1, 1, d).unbind(dim=1)
+        sh, sc = self.ada_out(cond).view(b, -1, 2, 1, d).unbind(dim=2)
         out = self.proj_out(_modulate(self.norm_out(tokens), sh, sc)).reshape(b, frames, hp, wp, p, p, c)
         return out.permute(0, 6, 1, 2, 4, 3, 5).reshape(b, c, frames, hp * p, wp * p)
 
@@ -267,7 +273,8 @@ class VideoDiT(nn.Module):
         first_frame_latent: Tensor | None = None,
     ) -> Tensor:
         """
-        ``x``: ``(B, C, T, H, W)`` noisy latents; ``t``: ``(B,)`` timestep indices.
+        ``x``: ``(B, C, T, H, W)`` noisy latents; ``t``: ``(B,)`` timestep indices, or ``(B, T)`` per frame
+        (0 marks a given, clean frame; train with ``trainers video --frame-noise``).
         ``context``: pooled ``(B, context_dim)`` or sequence ``(B, L, context_dim)``.
         ``first_frame_latent``: optional I2V lock ``(B or 1, C, H, W)`` — replaces frame 0 of ``x`` before embed.
         Returns the predicted velocity, shaped like ``x``.
@@ -314,9 +321,9 @@ class SlotMemoryBank(nn.Module):
         self.read = Attention(dim, num_heads, cross=True)
         self.write = Attention(dim, num_heads, cross=True)
         self.temporal = Attention(dim, num_heads)
-        self.norm_q = nn.LayerNorm(dim)
-        self.norm_s = nn.LayerNorm(dim)
-        self.norm_w = nn.LayerNorm(dim)
+        self.norm_q = LayerNorm(dim)
+        self.norm_s = LayerNorm(dim)
+        self.norm_w = LayerNorm(dim)
 
     def forward(self, tokens: Tensor, *, causal_temporal: bool = False) -> tuple[Tensor, Tensor]:
         """``tokens`` ``(B, T, N, D)`` -> updated tokens and temporally attended slot states ``(B, T, K, D)``."""
@@ -346,7 +353,7 @@ class IdentityTokenBank(nn.Module):
         self.num_tokens = num_tokens
         self.tokens = nn.Parameter(torch.randn(num_tokens, dim) * 0.02)
         self.cross = Attention(dim, num_heads, cross=True)
-        self.norm = nn.LayerNorm(dim)
+        self.norm = LayerNorm(dim)
         self.proj = nn.Linear(dim, dim)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)

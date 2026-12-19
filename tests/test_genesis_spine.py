@@ -122,6 +122,20 @@ def test_sdx_project_save_load(tmp_path: Path):
     assert loaded.layers is not None and loaded.layers.layers[0].id == "bg"
 
 
+def test_save_project_keeps_previous_manifest_when_replace_fails(tmp_path: Path, monkeypatch):
+    root = save_project(tmp_path / "demo.sdx", SdxProjectV0(prompt="first", seed=1))
+    before = (root / "project.json").read_text(encoding="utf-8")
+
+    def _boom(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("utils.world.atomic_write.os.replace", _boom)
+    with pytest.raises(OSError, match="replace failed"):
+        save_project(root, SdxProjectV0(prompt="second", seed=2))
+    assert (root / "project.json").read_text(encoding="utf-8") == before
+    assert load_project(root).prompt == "first"
+
+
 def test_typography_parse_and_composite(tmp_path: Path):
     spec = typo.parse_text_layer_spec("HELLO@5,5,24")
     assert spec.text == "HELLO" and spec.x == 5 and spec.size == 24

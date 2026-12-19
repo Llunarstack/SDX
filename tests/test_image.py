@@ -90,6 +90,13 @@ def test_nsfw_probability_above_half_triggers_the_age_check(fake_age, monkeypatc
     require_image_allowed(RED, sexual=False)
 
 
+def test_training_images_fail_closed_when_age_weights_are_missing(monkeypatch) -> None:
+    monkeypatch.setattr(mg, "_age_model", lambda: None)
+    with pytest.raises(ProhibitedContentError, match="training images"):
+        mg.require_training_image_allowed(GREEN, sexual=True)
+    mg.require_training_image_allowed(GREEN, sexual=False)
+
+
 def test_missing_weights_refuse_sexual_conditioning_but_warn_for_outputs(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(mg, "_age_model", lambda: None)
     ref = tmp_path / "ref.png"

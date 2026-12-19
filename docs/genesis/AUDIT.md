@@ -102,7 +102,7 @@ Stereo layout was a contradiction, not a rename: about 30 Genesis stereo helpers
 and five put them last, `(n, 2)`. Two functions named `pan_mono` (`utils/audio/stereo.py` and
 `utils/audio/pan_mono.py`) returned opposite layouts.
 
-**Fixed 2026-12-18 (uncommitted): 2,723 passed, 0 failed.**
+**Fixed 2026-12-18 in `af1dffa`: 2,723 passed, 0 failed.**
 
 - Old tests and callers use the current function (`edge_detect`, `noise_white`, `env_bool`, ...) or the module
   the lost name moved to (`clamp_int`, `remove_dc`, `letterbox`, `smootherstep`). Where nothing replaces a
@@ -117,15 +117,31 @@ and five put them last, `(n, 2)`. Two functions named `pan_mono` (`utils/audio/s
 
 A generator must check that `utils/<area>/<name>.py` is free before writing it.
 `tests/test_internal_imports.py` catches a lost name; a changed signature fails only in a test that calls it.
-The `chorus` and `flanger` breaks were hidden behind the `sine_tone` failure in their own tests. A one-off AST
-check that every keyword passed to an imported repo function is accepted reports all of the above at
-`146ae93` and nothing after the fix; as a test beside `test_internal_imports` it would cover untested callers.
+The `chorus` and `flanger` breaks were hidden behind the `sine_tone` failure in their own tests.
+`test_internal_imports.py::test_internal_calls_pass_accepted_arguments` now checks every call to an imported
+repo function against the argument names and positional count it accepts. At `146ae93` it reports 28 bad
+arguments: 21 in 13 tests and 7 in `chorus`, `flanger`, `sidechain` and `contrast_stretch`. After the fix it
+reports none.
 
 Older, separate failure, fixed: `test_image.py::test_wd_screen_drops_youth_rows` had failed since `92c48a0`
 (2026-12-06). `tag_manifest` drops a row whose image is missing (fail closed); the test now expects that.
 
-Still failing CI at `146ae93`: `ruff format --check` (43 files from the snapshot) and `ruff check` (9 autofixable).
-`d06e8ca` passed both.
+CI lint at `146ae93` failed `ruff format --check` (43 files from the snapshot) and `ruff check` (9 autofixable).
+`69036c7` fixes both with the formatter and autofix only.
+
+## Challenge F (2026-12-18)
+
+`pipelines/counterfactual_event.py` is the §54 counterfactual event, built from the impact fixture's modes,
+the Challenge B renderer, the timeline and transactions (I+T, deterministic). Seeded bugs are caught and
+rolled back: rings a sample late, video a frame early or late, sprites drawn at the wrong height, an
+unseeded backdrop, an edit that reaches the other ball. Video a frame late passed until contact times were
+measured from the sprites. Video and stems still come from one timeline, so the checks test the renderer and
+the synth against it; a learned generator would be judged by the same measurements.
+
+Measured on the demo (restitution 0.6 to 0.8): contacts seen within 0.26 ms of the impact events, heard
+onsets within 0.3 ms of the seen contacts, restitution heard in the ring strengths 0.6 and 0.8, no pixel
+changed outside the edited ball's footprint. `pipelines/impact.py` and `data/impact_sync.py` have no tests;
+`ring` now adds to the buffer instead of overwriting it, byte-identical for the one-impact fixture (six drops).
 
 ## Baseline for measurement
 

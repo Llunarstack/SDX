@@ -85,7 +85,7 @@ def _convert_dit_imagenet_to_sdx(raw_pt: Path, out_pt: Path) -> Path:
         return out_pt
 
     print(f"  Converting {raw_pt.name} → SDX format …")
-    raw = torch.load(str(raw_pt), map_location="cpu", weights_only=False)
+    raw = torch.load(str(raw_pt), map_location="cpu", weights_only=True)
     # The facebookresearch release is a bare state dict; other exports wrap it under "model".
     state = raw if "x_embedder.proj.weight" in raw else raw.get("model", raw)
     cfg = TrainConfig(
@@ -97,9 +97,12 @@ def _convert_dit_imagenet_to_sdx(raw_pt: Path, out_pt: Path) -> Path:
         beta_schedule="linear",
         prediction_type="epsilon",
     )
-    sdx_ckpt = {"model": state, "ema": state, "config": cfg, "steps": 0}
+    from utils.modeling.checkpoints import atomic_torch_save
+    from utils.runtime import to_plain_dict
+
+    sdx_ckpt = {"model": state, "ema": state, "config": to_plain_dict(cfg), "steps": 0}
     out_pt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(sdx_ckpt, str(out_pt))
+    atomic_torch_save(sdx_ckpt, out_pt)
     print(f"  Saved: {out_pt}")
     return out_pt
 
@@ -134,7 +137,9 @@ def _run_class_conditioned(ckpt: Path, args) -> Path:
     device = torch.device(args.device)
     print(f"\nLoading checkpoint: {ckpt}")
 
-    raw = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+    from utils.modeling.checkpoints import load_checkpoint_file
+
+    raw = load_checkpoint_file(ckpt)
     state = raw.get("ema") or raw.get("model")
     model = DiT_XL_2(input_size=32, num_classes=1000)
     model.load_state_dict(state, strict=False)

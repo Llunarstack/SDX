@@ -116,6 +116,12 @@ def resolve_font(font: str, size: float) -> ImageFont.FreeTypeFont | ImageFont.I
     for c in candidates:
         if c.is_file():
             try:
+                from fontTools.ttLib import TTFont
+
+                TTFont(str(c), lazy=True).close()
+            except Exception:
+                pass
+            try:
                 return ImageFont.truetype(str(c), size_i)
             except OSError:
                 continue
@@ -202,6 +208,23 @@ def _find_coeffs(pa: tuple[float, ...], pb: tuple[float, ...]) -> list[float]:
     return [float(x) for x in res]
 
 
+def _composite_rgba(base: Image.Image, overlay: Image.Image) -> Image.Image:
+    """Alpha-composite ``overlay`` onto ``base``. Uses the HLSL kernel when it matches Pillow."""
+    pil = Image.alpha_composite(base, overlay)
+    try:
+        from utils.accel.composite import alpha_over
+
+        fg = np.asarray(overlay.convert("RGBA"), dtype=np.float32) / 255.0
+        bg = np.asarray(base.convert("RGBA"), dtype=np.float32) / 255.0
+        mixed = alpha_over(fg, bg)
+        hlsl = Image.fromarray(np.clip(np.rint(mixed * 255.0), 0, 255).astype(np.uint8), mode="RGBA")
+        if np.max(np.abs(np.asarray(hlsl, dtype=np.int16) - np.asarray(pil, dtype=np.int16))) <= 1:
+            return hlsl
+    except Exception:
+        return pil
+    return pil
+
+
 def composite_text_layers(
     base: Image.Image,
     specs: list[TextLayerSpec],
@@ -218,7 +241,7 @@ def composite_text_layers(
         if not spec.id:
             spec.id = f"text_{i:03d}"
         layer = render_text_rgba(spec, canvas_size=(W, H))
-        canvas = Image.alpha_composite(canvas, layer)
+        canvas = _composite_rgba(canvas, layer)
         layers.append(layer)
         meta.append(spec.to_dict())
     return canvas.convert("RGB"), layers, meta

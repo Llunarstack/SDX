@@ -8,6 +8,8 @@ train with ``python train.py --manifest-jsonl <out>/manifest.jsonl --data-path <
 
 Every post passes the mandatory content-safety gate below (``blocking_tags`` / ``is_allowed``) before download.
 It drops CSAM-adjacent content, cannot be disabled, and runs at fetch time so illegal content never lands on disk.
+After the bytes arrive, ``require_training_image_allowed`` screens the image before the manifest keeps it.
+Sexual posts fail closed when the local CLIP age-check weights are absent; this path never downloads weights.
 Credentials come from the secrets file (default ``D:\\Development\\secret.txt``; override with --secrets or
 $SDX_SECRETS_FILE).
 """
@@ -614,6 +616,7 @@ class ScrapeStats:
     skipped_no_url: int = 0
     skipped_blocked_ext: int = 0
     skipped_invalid_media: int = 0
+    skipped_image_age: int = 0
     errors: int = 0
     posts_split: int = 0
     frames_extracted: int = 0
@@ -793,6 +796,26 @@ class BooruClient:
                     self._manifest_pending = 0
             self.stats.downloaded += 1
 
+    def _post_is_sexual(self, post: Post) -> bool:
+        from utils.safety.minor_guard import is_sexual
+
+        rating = (post.rating or "").strip().lower()[:1]
+        return rating in {"e", "q"} or is_sexual(post.caption)
+
+    def _screen_paths(self, post: Post, paths: list[Path], original: Path | None) -> bool:
+        """Image age screen after download. False means the files were rejected and removed."""
+        from utils.safety.minor_guard import ProhibitedContentError, require_training_image_allowed
+
+        sexual = self._post_is_sexual(post)
+        try:
+            for path in paths:
+                if path.is_file():
+                    require_training_image_allowed(str(path), sexual=sexual)
+        except ProhibitedContentError:
+            self._reject(post, "skipped_image_age", original if original is not None else (paths[0] if paths else None))
+            return False
+        return True
+
     def _fetch_one(self, post: Post) -> None:
         """Worker: download, optionally split GIF/video frames, append manifest rows."""
         ext = post.ext.lstrip(".") or "jpg"
@@ -819,6 +842,10 @@ class BooruClient:
             except Exception:
                 frames = []
         if frames:
+            if not self._screen_paths(post, [fr.abs_path for fr in frames], dest):
+                for fr in frames:
+                    _unlink(fr.abs_path)
+                return
             with self._lock:
                 self.stats.posts_split += 1
                 self.stats.frames_extracted += len(frames)
@@ -853,6 +880,11 @@ class BooruClient:
             out_fname = jpg.name
         elif not validate_trainable_image(dest):
             self._reject(post, "skipped_invalid_media", dest)
+            return
+        kept = self.images_dir / out_fname
+        if not self._screen_paths(post, [kept], dest if kept != dest else None):
+            if kept != dest:
+                _unlink(kept)
             return
         self._write_manifest_row(
             {
@@ -1386,6 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
         f"skipped_no_url={stats.skipped_no_url} errors={stats.errors}"
     )
     print(f"BLOCKED (unsafe content): {stats.skipped_unsafe}")
+    print(f"BLOCKED (image age check): {stats.skipped_image_age}")
     if stats.unsafe_tags:
         top = sorted(stats.unsafe_tags.items(), key=lambda kv: -kv[1])[:10]
         print("  blocked tags:", ", ".join(f"{t}={n}" for t, n in top))

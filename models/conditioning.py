@@ -3,7 +3,7 @@
 - ControlNet-style control: a control image (edges/depth/pose/layout) becomes spatial features added to
   the DiT patch tokens (``ControlNetEncoder``, ``encode_control_stack``, ``inject_control_tokens``).
 - ``ReferenceTokenProjector``: CLIP-style image embeddings -> extra cross-attention tokens (IP-Adapter style).
-- ``RAELatentBridge``: Representation-Autoencoder latents <-> SD-style 4-channel DiT latents.
+- ``RAELatentBridge``: Representation-Autoencoder latents <-> DiT latents of ``dit_channels``.
 - ``PromptParser`` / ``attribute_binding_heatmap``: rule-based prompt structure (subject, attributes,
   relations, negation, count) for adherence tooling.
 """
@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .triton_ops import GELU, LayerNorm
 
 CONTROL_TYPE_NAMES = (
     "unknown",
@@ -164,7 +166,7 @@ class ControlNetEncoder(nn.Module):
         self.patch_size = int(patch_size)
         self.in_channels = int(in_channels)
         self.proj = nn.Conv2d(self.in_channels, hidden_size, kernel_size=self.patch_size, stride=self.patch_size)
-        self.norm = nn.LayerNorm(hidden_size)
+        self.norm = LayerNorm(hidden_size)
         self.num_control_types = int(max(0, num_control_types))
         self.type_embed = nn.Embedding(self.num_control_types, hidden_size) if self.num_control_types > 0 else None
 
@@ -243,8 +245,8 @@ class ReferenceTokenProjector(nn.Module):
         h = max(int(clip_dim), int(hidden_size))
         self.net = nn.Sequential(
             nn.Linear(int(clip_dim), h),
-            nn.LayerNorm(h),
-            nn.GELU(),
+            LayerNorm(h),
+            GELU(),
             nn.Linear(h, self.hidden_size * self.num_tokens),
         )
         nn.init.normal_(self.net[0].weight, std=0.02)
@@ -258,8 +260,23 @@ class ReferenceTokenProjector(nn.Module):
         return x.view(b, self.num_tokens, self.hidden_size)
 
 
+def rae_latent_needs_bridge(channels: int, bridge: RAELatentBridge) -> bool:
+    """Whether ``channels`` should be mapped by ``bridge`` before the DiT sees the latent.
+
+    A width that already equals ``dit_channels`` is treated as DiT space, except when the RAE width
+    differs: then a 4-channel RAE latent must still be mapped onto a 16-channel DiT. When both widths
+    are equal the spaces are ambiguous, and the previous skip-if-already-DiT-width behaviour is kept.
+    """
+    dit_ch = int(bridge.dit_channels)
+    rae_ch = int(bridge.rae_channels)
+    ch = int(channels)
+    if ch == dit_ch and rae_ch == dit_ch:
+        return False
+    return ch == rae_ch or ch != dit_ch
+
+
 class RAELatentBridge(nn.Module):
-    """Maps RAE latent (B, C_rae, h, w) ↔ DiT latent (B, 4, h, w). Spatial size unchanged."""
+    """Maps RAE latent (B, C_rae, h, w) ↔ DiT latent (B, dit_channels, h, w). Spatial size unchanged."""
 
     def __init__(self, rae_channels: int, dit_channels: int = 4, *, learnable_output_scale: bool = False):
         super().__init__()

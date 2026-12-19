@@ -37,6 +37,11 @@ Success criteria:
 - [x] Integration challenge B (§54): one world state drives image, geometry, audio and frames; a move
   re-renders only its dependents, inside a transaction that commits only when measured checks pass and
   the update matches a full re-render (`pipelines/scene_edit.py`, `genesis scene-edit`). Deterministic renderer.
+- [x] Integration challenge F (§54): drop two balls, change one cause of one ball (height, restitution,
+  material or release time) and commit the counterfactual only if every change lies in that cause's future:
+  earlier frames and samples byte-identical, the other ball and the backdrop untouched, contacts seen in the
+  frames and onsets heard in the stems matching the physics (`pipelines/counterfactual_event.py`,
+  `genesis counterfactual-event`). Deterministic harness, not a learned model.
 
 ## Wave 3–4 (landed as scaffolds / I+T CPU modules)
 

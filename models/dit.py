@@ -21,6 +21,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import Attention, Mlp, PatchEmbed
 
+from .triton_ops import GELU, LayerNorm, SiLU
+
 
 def modulate(x, shift, scale):
     """adaLN modulation ``x * (1 + scale) + shift`` with per-sample ``(B, D)`` shift/scale over ``(B, N, D)``.
@@ -80,7 +82,7 @@ class TimestepEmbedder(nn.Module):
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=True),
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
@@ -130,18 +132,18 @@ class DiTBlock(nn.Module):
         **block_kwargs,
     ):
         super().__init__()
-        self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm1 = LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, **block_kwargs)
-        self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm2 = LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
         if moe_num_experts > 0:
             self.mlp = MoEFeedForward(
-                hidden_size, mlp_hidden_dim, num_experts=int(moe_num_experts), top_k=int(moe_top_k), act_layer=nn.GELU
+                hidden_size, mlp_hidden_dim, num_experts=int(moe_num_experts), top_k=int(moe_top_k), act_layer=GELU
             )
         else:
-            self.mlp = Mlp(in_features=hidden_size, hidden_features=mlp_hidden_dim, act_layer=nn.GELU, drop=0)
+            self.mlp = Mlp(in_features=hidden_size, hidden_features=mlp_hidden_dim, act_layer=GELU, drop=0)
         self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(hidden_size, 6 * hidden_size, bias=True),
         )
 
@@ -161,10 +163,10 @@ class FinalLayer(nn.Module):
 
     def __init__(self, hidden_size, patch_size, out_channels):
         super().__init__()
-        self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm_final = LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True)
         self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
+            SiLU(),
             nn.Linear(hidden_size, 2 * hidden_size, bias=True),
         )
 
@@ -421,7 +423,7 @@ class MoEFeedForward(MoEExperts):
         num_experts: int,
         top_k: int = 2,
         dropout: float = 0.0,
-        act_layer=nn.GELU,
+        act_layer=GELU,
     ):
         experts = nn.ModuleList(
             nn.Sequential(

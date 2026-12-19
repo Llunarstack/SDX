@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.18)
-project(sdx_native LANGUAGES CXX)
+project(sdx_native LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -18,6 +20,12 @@ function(sdx_library name)
 endfunction()
 
 sdx_library(sdx_cpu src/sdx_cpu.cpp)
+sdx_library(sdx_c ../c/sdx_luma.c)
+
+if(WIN32)
+  sdx_library(sdx_hlsl src/sdx_hlsl.cpp)
+  target_link_libraries(sdx_hlsl PRIVATE d3d11 dxgi d3dcompiler)
+endif()
 
 if(SDX_BUILD_CUDA)
   enable_language(CUDA)

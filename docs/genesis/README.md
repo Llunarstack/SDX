@@ -8,8 +8,12 @@ Blueprint, ObjectSpace, Style Genome, and TCIS code.
 |-----|---------|
 | [AUDIT.md](AUDIT.md) | Phase 0 inventory: what exists vs Genesis proposals |
 | [CONTRACTS.md](CONTRACTS.md) | WorldObject, LayerStack, Transaction, `.sdx` project schemas |
+| [WORLD.md](WORLD.md) | World integration: IDs, `sdx.timeline.v1`, challenge F |
+| [HISTORY.md](HISTORY.md) | Historical audit of releases and branches |
+| [GENESIS_POC.md](GENESIS_POC.md) | Entity-token vs caption experiment protocol |
 | [ROADMAP.md](ROADMAP.md) | Phase 0–2 commitments only |
 | [INVENTORY.md](INVENTORY.md) | Living subsystem status table |
+| [../v15/README.md](../v15/README.md) | V15 program vocabulary, capability inventory, audits |
 
 **Status labels used everywhere:** implemented+tested · implemented-untrained · experimental · scaffold · missing · blocked-by-tool.
 

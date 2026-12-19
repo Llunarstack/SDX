@@ -52,6 +52,7 @@ __all__ = [
     "require_allowed",
     "require_encodable",
     "require_image_allowed",
+    "require_training_image_allowed",
 ]
 
 YOUTH_NEGATIVE = "child, childlike body, underage, young-looking face"
@@ -751,6 +752,20 @@ def _nsfw_scorer():
         return None
     device = _device()
     return lambda rgb: score_nsfw_probability(rgb, device=device)
+
+
+def require_training_image_allowed(images, *, sexual: bool) -> None:
+    """Screen a training image. Sexual images fail closed when the local CLIP weights are absent.
+
+    This never downloads weights. Generation outputs may proceed with a warning when CLIP is
+    missing; training data may not, because a missed minor depiction would enter the dataset.
+    """
+    if sexual and _age_model() is None:
+        raise ProhibitedContentError(
+            "Refused: sexual training images need the CLIP ViT-L/14 age check, and those weights "
+            "are not installed locally. This block cannot be disabled and does not download weights."
+        )
+    require_image_allowed(images, sexual=sexual)
 
 
 def require_image_allowed(images, *, sexual: bool, conditioning: bool = False) -> None:

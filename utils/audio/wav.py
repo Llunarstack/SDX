@@ -1,5 +1,8 @@
-"""WAV read/write through ``scipy.io.wavfile``: int PCM 8/16/24/32-bit and float WAV, resampled and channel-matched
-on read, 16-bit PCM on write. numpy/scipy only, so indexing tools need no torch."""
+"""Audio read/write: WAV through ``scipy.io.wavfile``, and FLAC/OGG/AIFF through optional ``soundfile``.
+
+Integer PCM is scaled to [-1, 1], then resampled and channel-matched. numpy/scipy stay enough for WAV;
+``soundfile`` is used only for the extra containers. Write stays 16-bit PCM WAV.
+"""
 
 from __future__ import annotations
 
@@ -8,18 +11,13 @@ from pathlib import Path
 
 import numpy as np
 
+_SOUNDFILE_EXTS = {".flac", ".ogg", ".aiff", ".aif", ".mp3"}
 
-def read_wav(path: str | Path, sample_rate: int, channels: int) -> np.ndarray:
-    """``(channels, N)`` float32 in [-1, 1]: integer PCM is scaled by its full range, the rate is resampled
-    (polyphase) to ``sample_rate``, mono is duplicated to stereo and stereo averaged to mono when needed."""
-    from scipy.io import wavfile
+
+def _match_channels_and_rate(x: np.ndarray, sr: int, sample_rate: int, channels: int) -> np.ndarray:
     from scipy.signal import resample_poly
 
-    sr, data = wavfile.read(str(path))
-    if data.dtype.kind in "iu":
-        info = np.iinfo(data.dtype)
-        data = (data.astype(np.float64) - (info.max + info.min + 1) / 2.0) / ((info.max - info.min + 1) / 2.0)
-    x = np.asarray(data, dtype=np.float32)
+    x = np.asarray(x, dtype=np.float32)
     x = x[None] if x.ndim == 1 else x.T
     if x.shape[0] != channels:
         x = np.repeat(x.mean(0, keepdims=True), channels, axis=0)
@@ -27,6 +25,28 @@ def read_wav(path: str | Path, sample_rate: int, channels: int) -> np.ndarray:
         g = gcd(int(sr), int(sample_rate))
         x = resample_poly(x, int(sample_rate) // g, int(sr) // g, axis=-1).astype(np.float32)
     return x
+
+
+def read_wav(path: str | Path, sample_rate: int, channels: int) -> np.ndarray:
+    """``(channels, N)`` float32 in [-1, 1]: integer PCM is scaled by its full range, the rate is resampled
+    (polyphase) to ``sample_rate``, mono is duplicated to stereo and stereo averaged to mono when needed."""
+    from scipy.io import wavfile
+
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix in _SOUNDFILE_EXTS:
+        try:
+            import soundfile as sf
+        except ImportError as exc:
+            raise ImportError(f"reading {suffix} needs soundfile: pip install soundfile") from exc
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        return _match_channels_and_rate(data, int(sr), sample_rate, channels)
+
+    sr, data = wavfile.read(str(path))
+    if data.dtype.kind in "iu":
+        info = np.iinfo(data.dtype)
+        data = (data.astype(np.float64) - (info.max + info.min + 1) / 2.0) / ((info.max - info.min + 1) / 2.0)
+    return _match_channels_and_rate(data, int(sr), sample_rate, channels)
 
 
 def write_wav(path: str | Path, wav, sample_rate: int) -> Path:

@@ -6,7 +6,9 @@ output is a waveform via ``torch.istft`` with no neural vocoder.
 
   * Time positions are RoPE (relative, so any clip length works, and longer clips than seen in training degrade
     gracefully); QK-RMSNorm keeps attention logits bounded in bf16.
-  * Flow time enters through adaLN-Zero (the ``models.dit`` / ``models.video_dit`` pattern).
+  * Flow time enters through adaLN-Zero (the ``models.dit`` / ``models.video_dit`` pattern), one value per clip or
+    one per STFT frame: frames at time 0 are given audio, which is how :func:`flow_sample` continues, infills and
+    loops a clip (``known``); :func:`audio_flow_loss` teaches it with ``frame_noise``.
   * Optional text context: pooled ``(B, Dc)`` shifts the conditioning vector; a sequence ``(B, L, Dc)`` additionally
     feeds a zero-initialized cross-attention in every block (as in ``VideoDiT``). All-zero context is the
     classifier-free-guidance null, which the trainer's condition dropout teaches.
@@ -31,6 +33,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from .dit import timestep_embedding
+from .triton_ops import GELU, LayerNorm, RMSNorm, SiLU
 
 
 def _rope(x: Tensor, pos: Tensor) -> Tensor:
@@ -39,6 +42,13 @@ def _rope(x: Tensor, pos: Tensor) -> Tensor:
     freqs = 10000.0 ** (-torch.arange(half, device=x.device, dtype=torch.float32) / half)
     ang = pos.float()[:, None] * freqs[None]
     cos, sin = ang.cos().to(x.dtype), ang.sin().to(x.dtype)
+    from .triton_ops import triton_apply_rope
+
+    cos_full = torch.cat([cos, cos], dim=-1)
+    sin_full = torch.cat([sin, sin], dim=-1)
+    fast = triton_apply_rope(x, cos_full, sin_full)
+    if fast is not None:
+        return fast
     x1, x2 = x[..., :half], x[..., half:]
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
@@ -51,8 +61,8 @@ class _Attention(nn.Module):
         self.h = num_heads
         self.q = nn.Linear(dim, dim)
         self.kv = nn.Linear(kv_dim or dim, 2 * dim)
-        self.q_norm = nn.RMSNorm(dim // num_heads)
-        self.k_norm = nn.RMSNorm(dim // num_heads)
+        self.q_norm = RMSNorm(dim // num_heads)
+        self.k_norm = RMSNorm(dim // num_heads)
         self.out = nn.Linear(dim, dim)
 
     def forward(self, x: Tensor, kv: Tensor | None = None, pos: Tensor | None = None) -> Tensor:
@@ -72,13 +82,13 @@ class AudioDiTBlock(nn.Module):
 
     def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0, context: bool = False) -> None:
         super().__init__()
-        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False)
+        self.norm1 = LayerNorm(dim, elementwise_affine=False)
         self.attn = _Attention(dim, num_heads)
-        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False)
+        self.norm2 = LayerNorm(dim, elementwise_affine=False)
         hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(approximate="tanh"), nn.Linear(hidden, dim))
         self.cross = _Attention(dim, num_heads) if context else None
-        self.norm_c = nn.LayerNorm(dim) if context else nn.Identity()
+        self.norm_c = LayerNorm(dim) if context else nn.Identity()
         if self.cross is not None:  # starts as identity so the unconditional path trains first
             nn.init.zeros_(self.cross.out.weight)
             nn.init.zeros_(self.cross.out.bias)
@@ -87,7 +97,8 @@ class AudioDiTBlock(nn.Module):
         nn.init.zeros_(self.ada.bias)
 
     def forward(self, x: Tensor, cond: Tensor, pos: Tensor, ctx: Tensor | None = None) -> Tensor:
-        sh1, sc1, g1, sh2, sc2, g2 = self.ada(cond)[:, None].chunk(6, dim=-1)
+        """``cond`` ``(B, 1, D)`` for the whole clip or ``(B, T, D)`` per frame."""
+        sh1, sc1, g1, sh2, sc2, g2 = self.ada(cond).chunk(6, dim=-1)
         x = x + g1 * self.attn(self.norm1(x) * (1 + sc1) + sh1, pos=pos)
         if ctx is not None and self.cross is not None:
             x = x + self.cross(self.norm_c(x), kv=ctx)
@@ -109,13 +120,13 @@ class ReferenceEncoder(nn.Module):
         self.proj = nn.Linear(token_dim, dim)
         self.convs = nn.Sequential(
             nn.Conv1d(dim, dim, 5, stride=2, padding=2),
-            nn.GELU(),
+            GELU(),
             nn.Conv1d(dim, dim, 5, stride=2, padding=2),
-            nn.GELU(),
+            GELU(),
         )
         self.queries = nn.Parameter(torch.randn(num_tokens, dim) * 0.02)
         self.pool = _Attention(dim, num_heads)
-        self.norm = nn.LayerNorm(dim)
+        self.norm = LayerNorm(dim)
 
     def forward(self, reference: Tensor | None, keep: Tensor | None, like: Tensor) -> Tensor:
         """``keep`` ``(B, R)`` 0/1 per slot; ``like`` supplies batch size, dtype and device."""
@@ -159,12 +170,12 @@ class AudioDiT(nn.Module):
         self.num_refs = int(num_refs)
         token_dim = in_channels * freq_bins
         self.proj_in = nn.Linear(token_dim, dim)
-        self.t_embed = nn.Sequential(nn.Linear(dim, dim), nn.SiLU(), nn.Linear(dim, dim))
+        self.t_embed = nn.Sequential(nn.Linear(dim, dim), SiLU(), nn.Linear(dim, dim))
         self.context_proj = nn.Linear(context_dim, dim) if context_dim else None
         self.ref_encoder = ReferenceEncoder(token_dim, dim, num_refs, ref_tokens, num_heads) if num_refs else None
         cross = bool(context_dim) or bool(num_refs)
         self.blocks = nn.ModuleList([AudioDiTBlock(dim, num_heads, mlp_ratio, context=cross) for _ in range(depth)])
-        self.norm_out = nn.LayerNorm(dim, elementwise_affine=False)
+        self.norm_out = LayerNorm(dim, elementwise_affine=False)
         self.ada_out = nn.Linear(dim, 2 * dim)
         self.proj_out = nn.Linear(dim, token_dim)
         for layer in (self.ada_out, self.proj_out):  # DiT final-layer zero init: the model starts predicting 0
@@ -180,15 +191,18 @@ class AudioDiT(nn.Module):
         reference: Tensor | None = None,
         reference_keep: Tensor | None = None,
     ) -> Tensor:
-        """Predicted clean ``x0`` for noisy ``x`` ``(B, 2C, F, T)``; ``t`` flow-time indices ``(B,)`` on the 0..999
-        grid; ``context`` pooled ``(B, Dc)`` or sequence ``(B, L, Dc)``; ``reference`` ``(B, R, 2C, F, Tr)`` encoded
-        reference clips with optional ``reference_keep`` ``(B, R)`` (0 = absent / dropped)."""
+        """Predicted clean ``x0`` for noisy ``x`` ``(B, 2C, F, T)``; ``t`` flow-time indices on the 0..999 grid,
+        ``(B,)`` or per frame ``(B, T)``; ``context`` pooled ``(B, Dc)`` or sequence ``(B, L, Dc)``; ``reference``
+        ``(B, R, 2C, F, Tr)`` encoded reference clips with optional ``reference_keep`` ``(B, R)`` (0 = absent /
+        dropped)."""
         b, c, f, frames = x.shape
+        if t.shape not in ((b,), (b, frames)):
+            raise ValueError(f"Expected t of shape ({b},) or ({b}, {frames}), got {tuple(t.shape)}")
         tokens = self.proj_in(x.reshape(b, c * f, frames).transpose(1, 2))
-        cond = self.t_embed(timestep_embedding(t, tokens.shape[-1]).to(tokens.dtype))
+        cond = self.t_embed(timestep_embedding(t, tokens.shape[-1]).to(tokens.dtype)).view(b, -1, tokens.shape[-1])
         ctx = None
         if context is not None and self.context_proj is not None:
-            cond = cond + self.context_proj(context.mean(dim=1) if context.ndim == 3 else context)
+            cond = cond + self.context_proj(context.mean(dim=1) if context.ndim == 3 else context)[:, None]
             ctx = self.context_proj(context) if context.ndim == 3 else None
         if self.ref_encoder is not None:
             ref = self.ref_encoder(reference, reference_keep, tokens)
@@ -196,7 +210,7 @@ class AudioDiT(nn.Module):
         pos = torch.arange(frames, device=x.device)
         for block in self.blocks:
             tokens = block(tokens, cond, pos, ctx)
-        sh, sc = self.ada_out(cond)[:, None].chunk(2, dim=-1)
+        sh, sc = self.ada_out(cond).chunk(2, dim=-1)
         out = self.proj_out(self.norm_out(tokens) * (1 + sc) + sh)
         return out.transpose(1, 2).reshape(b, c, f, frames)
 
@@ -241,8 +255,33 @@ def predict_velocity(
     the near-clean end, where ``v`` is pure noise and unpredictable, from dominating the loss by ``1/s^2``. ``cond``
     goes to the model (``context``, ``reference``, ``reference_keep``)."""
     x0_hat = model(x_t, t_idx, **cond).float()
-    s = (t_idx.float() / float(num_timesteps - 1)).clamp_min(0.05).view(-1, *([1] * (x_t.dim() - 1)))
-    return (x_t.float() - x0_hat) / s, x0_hat
+    return _velocity_from_x0(x_t, x0_hat, t_idx, num_timesteps), x0_hat
+
+
+def _velocity_from_x0(x_t: Tensor, x0_hat: Tensor, t_idx: Tensor, num_timesteps: int) -> Tensor:
+    """``(x_t - x0_hat) / s`` in float32, ``s`` floored at 0.05; ``t_idx`` per sample ``(B,)`` or per frame ``(B, T)``."""
+    s = (t_idx.float() / float(num_timesteps - 1)).clamp_min(0.05)
+    s = s.view(s.shape[0], *([1] * (x_t.dim() - 2)), -1)  # (B, 1, 1, 1), or (B, 1, 1, T) per frame
+    return (x_t.float() - x0_hat) / s
+
+
+def given_frame_mask(batch: int, frames: int, prob: float, device: torch.device | str | None = None) -> Tensor:
+    """``(B, T)`` True where a frame is given clean (training for continuation, lead-ins and infill).
+
+    Each row, with probability ``prob``, keeps everything outside one hole of 1..T-1 frames; the hole runs to the end
+    (continuation), starts at frame 0 (lead-in) or sits anywhere (infill), a third each. Other rows are all False.
+    """
+    out = torch.zeros(batch, frames, dtype=torch.bool, device=device)
+    if prob <= 0.0 or frames < 2:
+        return out
+    rows = torch.rand(batch, device=device) < float(prob)
+    length = torch.randint(1, frames, (batch,), device=device)
+    kind = torch.randint(0, 3, (batch,), device=device)
+    anywhere = (torch.rand(batch, device=device) * (frames - length + 1)).long()
+    start = torch.where(kind == 0, frames - length, torch.where(kind == 1, torch.zeros_like(length), anywhere))
+    j = torch.arange(frames, device=device)
+    hole = (j >= start[:, None]) & (j < (start + length)[:, None])
+    return rows[:, None] & ~hole
 
 
 def audio_flow_loss(
@@ -256,6 +295,7 @@ def audio_flow_loss(
     spectral_weight: float = 0.0,
     num_timesteps: int = 1000,
     shift: float = 1.0,
+    frame_noise: float = 0.0,
 ) -> tuple[Tensor, dict[str, float]]:
     """``L_flow + spectral_weight * L_spectral`` on representations ``x0`` ``(B, 2C, F, T)``.
 
@@ -264,6 +304,9 @@ def audio_flow_loss(
     ``spectral_weight > 0`` (needs ``repr``) the predicted ``x0_hat`` is decoded by ``repr`` and compared with the
     clean waveform by :func:`mr_stft_loss`, weighted per sample by ``1 - s``: near pure noise ``x0_hat`` is a blur
     either way.
+
+    ``frame_noise``: per-row probability of a :func:`given_frame_mask` row. Its given frames enter clean at per-frame
+    time 0 and carry no loss (the spectral term decodes them as the clean audio, as sampling will keep them).
     """
     from diffusion.flow_matching import flow_time_to_index, sample_flow_time
 
@@ -273,8 +316,19 @@ def audio_flow_loss(
     eps = torch.randn_like(x0)
     x_t = (1.0 - st) * x0 + st * eps
     cond = {"context": context, "reference": reference, "reference_keep": reference_keep}
-    v, x0_hat = predict_velocity(model, x_t, t_idx, num_timesteps, **cond)
-    flow = (v - (eps - x0).float()).pow(2).flatten(1).mean(dim=1).mean()
+    given = given_frame_mask(x0.shape[0], x0.shape[-1], frame_noise, x0.device)
+    t_model = t_idx
+    if bool(given.any()):
+        t_model = t_idx[:, None].expand_as(given).masked_fill(given, 0)
+        x_t = torch.where(given[:, None, None], x0, x_t)
+    v, x0_hat = predict_velocity(model, x_t, t_model, num_timesteps, **cond)
+    err = (v - (eps - x0).float()).pow(2)
+    if bool(given.any()):
+        free = (~given)[:, None, None].to(err.dtype)
+        flow = (err * free).sum() / free.expand_as(err).sum()
+        x0_hat = torch.where(given[:, None, None], x0.float(), x0_hat)
+    else:
+        flow = err.flatten(1).mean(dim=1).mean()
     logs = {"flow": float(flow.detach())}
     loss = flow
     if spectral_weight > 0:
@@ -298,10 +352,14 @@ def flow_sample(
     solver: str = "euler",
     cfg_scale: float = 1.0,
     cfg_interval: tuple[float, float] = (0.0, 1.0),
+    apg_eta: float = -1.0,
+    cfg_rescale: float = 0.0,
     shift: float = 1.0,
     num_timesteps: int = 1000,
     generator: torch.Generator | None = None,
     device: torch.device | str = "cpu",
+    known: Tensor | None = None,
+    known_mask: Tensor | None = None,
 ) -> Tensor:
     """Integrate ``dx/ds = v`` from noise (``s = 1``) to data (``s = 0``) on the SD3-shifted grid; returns ``x0``.
 
@@ -313,12 +371,33 @@ def flow_sample(
     * ``cfg_interval = (lo, hi)``: guide only while ``lo <= s <= hi`` (Kynkaanniemi et al. 2024, "Applying
       guidance in a limited interval"): guidance at high noise mostly collapses variety and at low noise adds
       artifacts; outside the interval the conditional prediction is used alone, at half the cost.
+    * ``apg_eta >= 0`` (APG, Sadat et al. 2024) and ``cfg_rescale`` in ``(0, 1]`` (Lin et al. 2024) reshape the guided
+      estimate in x0 space with :func:`utils.generation.guidance.combine_guided_prediction`, the image sampler's
+      combiner. High ``cfg_scale`` distorts mostly through the part of ``x0_cond - x0_uncond`` parallel to ``x0_cond``
+      (it inflates level and saturates); APG keeps the orthogonal part plus ``eta`` times the parallel one. Rescale
+      pulls the guided estimate's spread back to the conditional one's. Both off (the defaults) is plain CFG, bit for bit.
+    * ``known`` (``shape``) with ``known_mask`` ``(T,)`` or ``(B, T)``: continuation / infill. Frames where the mask
+      is True are given: the model sees them clean at per-frame time 0 and they never change, so the output keeps
+      them exactly. Needs a model trained with ``frame_noise``.
     """
     from diffusion.schedules import time_shift
 
     if solver not in ("euler", "heun"):
         raise ValueError(f"solver must be 'euler' or 'heun', got {solver!r}")
+    if not 0.0 <= float(cfg_rescale) <= 1.0:
+        raise ValueError(f"cfg_rescale must be in [0, 1], got {cfg_rescale}")
+    if float(apg_eta) > 1.0:
+        raise ValueError(f"apg_eta must be <= 1 (negative turns APG off), got {apg_eta}")
     x = torch.randn(shape, generator=generator, device="cpu").to(device)
+    mask = None
+    if (known is None) != (known_mask is None):
+        raise ValueError("known and known_mask go together")
+    if known is not None:
+        mask = known_mask.to(device=device, dtype=torch.bool)
+        mask = mask.expand(shape[0], -1) if mask.ndim == 1 else mask
+        if tuple(known.shape) != tuple(shape) or tuple(mask.shape) != (shape[0], shape[-1]) or bool(mask.all()):
+            raise ValueError(f"known must have shape {tuple(shape)} and known_mask ({shape[-1]},) with a frame free")
+        x = torch.where(mask[:, None, None], known.to(x), x)
     grid = torch.linspace(1.0, 0.0, int(steps) + 1)
     if float(shift) != 1.0:
         grid = time_shift(grid, float(shift))
@@ -332,14 +411,33 @@ def flow_sample(
             "reference": torch.cat([reference, reference]) if reference is not None else None,
             "reference_keep": torch.cat([keep, torch.zeros_like(keep)]) if keep is not None else None,
         }
+    shaped = guidable and (float(apg_eta) >= 0.0 or float(cfg_rescale) > 0.0)
+    if shaped:
+        from utils.generation.guidance import GuidanceConfig, GuidanceState, combine_guided_prediction
+
+        g_config = GuidanceConfig(apg_eta=float(apg_eta), rescale=float(cfg_rescale))
+        g_state = GuidanceState()
 
     def velocity(x: Tensor, s: float) -> Tensor:
         t_idx = torch.full((b,), round(s * (num_timesteps - 1)), device=device, dtype=torch.long)
+        if mask is not None:
+            t_idx = t_idx[:, None].expand_as(mask).masked_fill(mask, 0)
         if guidable and cfg_interval[0] <= s <= cfg_interval[1]:
             xx, tt = torch.cat([x, x]), torch.cat([t_idx, t_idx])
-            v_c, v_u = predict_velocity(model, xx, tt, num_timesteps, **both)[0].chunk(2)
-            return v_u + float(cfg_scale) * (v_c - v_u)
-        return predict_velocity(model, x, t_idx, num_timesteps, **cond)[0]
+            v_both, x0_both = predict_velocity(model, xx, tt, num_timesteps, **both)
+            if shaped:  # guide the denoised estimates, then turn the result back into a velocity
+                x0_c, x0_u = x0_both.chunk(2)
+                x0 = combine_guided_prediction(
+                    x0_c, x0_u, x.float(), cfg_scale=float(cfg_scale), config=g_config, x0_affine=(0.0, 1.0),
+                    state=g_state,
+                )  # fmt: skip
+                v = _velocity_from_x0(x, x0, t_idx, num_timesteps)
+            else:
+                v_c, v_u = v_both.chunk(2)
+                v = v_u + float(cfg_scale) * (v_c - v_u)
+        else:
+            v = predict_velocity(model, x, t_idx, num_timesteps, **cond)[0]
+        return v if mask is None else v.masked_fill(mask[:, None, None], 0.0)
 
     for i in range(int(steps)):
         s, s_next = float(grid[i]), float(grid[i + 1])

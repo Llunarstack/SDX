@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from utils.modeling.architecture import ar_conditioning_vector, parse_num_ar_blocks_from_row
+from utils.modeling.checkpoints import atomic_torch_save
 from utils.runtime import json_dumps, json_loads
 from utils.runtime import to_plain_dict as _config_to_plain_dict
 
@@ -452,10 +453,10 @@ def main() -> int:
             "epoch": epoch + 1,
             "loss": avg_loss,
         }
-        torch.save(ckpt, out_dir / "last.pt")
+        atomic_torch_save(ckpt, out_dir / "last.pt")
         if avg_loss < best_loss:
             best_loss = avg_loss
-            torch.save(ckpt, out_dir / "best.pt")
+            atomic_torch_save(ckpt, out_dir / "best.pt")
             if args.save_ema:
                 model_ema = build_vit_model(
                     cfg.model_name,
@@ -471,7 +472,7 @@ def main() -> int:
                 )
                 model_ema.to(device)
                 ema.copy_to(model_ema)
-                torch.save(
+                atomic_torch_save(
                     {
                         "state_dict": model_ema.state_dict(),
                         "config": _config_to_plain_dict(cfg),

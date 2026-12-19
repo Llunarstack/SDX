@@ -30,10 +30,12 @@ SAMPLE_PY = Path(__file__).resolve().parents[2] / "sample.py"
 
 
 def _maybe_rae_to_dit(z: torch.Tensor, ae_type: str, rae_bridge) -> torch.Tensor:
-    """Map RAE latent (B,C,h,w) to DiT 4-channel space when checkpoint includes RAELatentBridge."""
+    """Map an RAE latent to the DiT channel count when the checkpoint includes an RAELatentBridge."""
     if z is None or ae_type != "rae" or rae_bridge is None:
         return z
-    if z.shape[1] == 4:
+    from models.conditioning import rae_latent_needs_bridge
+
+    if not rae_latent_needs_bridge(int(z.shape[1]), rae_bridge):
         return z
     return rae_bridge.rae_to_dit(z)
 
@@ -42,6 +44,50 @@ def load_model_from_ckpt(ckpt_path, device="cuda"):
     from utils.modeling.checkpoints import load_sampler_checkpoint
 
     return load_sampler_checkpoint(ckpt_path, device=device, reject_enhanced=True, verbose=True)
+
+
+# What the autoguidance model must share with the main one: what it predicts, and in which latent and text spaces.
+_GUIDE_MATCH_KEYS = (
+    "prediction_type",
+    "flow_matching_training",
+    "num_timesteps",
+    "latent_channels",
+    "vae_model",
+    "autoencoder_type",
+    "text_encoder",
+    "text_encoder_mode",
+)
+
+
+def load_guide_model(args: Any, cfg: Any, device: Any) -> Any:
+    """``--autoguide-ckpt``: the weaker model for autoguidance (loaded as is: no LoRAs, no compile), or None."""
+    path = str(getattr(args, "autoguide_ckpt", "") or "").strip()
+    scale = float(getattr(args, "autoguide_scale", 0.0) or 0.0)
+    if bool(path) != bool(scale):
+        raise ValueError("--autoguide-ckpt and --autoguide-scale go together (scale 0.5 is a starting point)")
+    if not path:
+        return None
+    guide, guide_cfg, _, _ = load_model_from_ckpt(path, device)
+    diff = [k for k in _GUIDE_MATCH_KEYS if getattr(guide_cfg, k, None) != getattr(cfg, k, None)]
+    if diff:
+        # A guide that predicts something else would steer by the mismatch, not by the main model's errors.
+        raise ValueError(f"--autoguide-ckpt differs from --ckpt in {', '.join(diff)}")
+    return guide.eval()
+
+
+def variation_kwargs(args: Any) -> dict[str, Any]:
+    """``--variation-seed`` / ``--variation-strength`` as ``sample_loop`` kwargs; ``{}`` when off.
+
+    Raises:
+        ValueError: one flag without the other, or a strength outside [0, 1].
+    """
+    seed = getattr(args, "variation_seed", None)
+    strength = float(getattr(args, "variation_strength", 0.0) or 0.0)
+    if (seed is None) != (strength == 0.0):
+        raise ValueError("--variation-seed and --variation-strength go together (strength 0.1-0.3 varies detail)")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError(f"--variation-strength must be in [0, 1], got {strength}")
+    return {} if seed is None else {"variation_seed": int(seed), "variation_strength": strength}
 
 
 # Per-process text-embedding cache: (prompt, negative, style, layout, t5 hash) -> (cond, uncond, style_emb).
@@ -829,7 +875,7 @@ def inject_reference_conditioning(
     proj = ReferenceTokenProjector(clip_dim, hs, ntok).to(device)
     apt = str(getattr(args, "reference_adapter_pt", "") or "").strip()
     if apt:
-        sd = torch.load(apt, map_location="cpu", weights_only=False)
+        sd = torch.load(apt, map_location="cpu", weights_only=True)
         if isinstance(sd, dict):
             if "state_dict" in sd and isinstance(sd["state_dict"], dict):
                 sd = sd["state_dict"]
@@ -1227,6 +1273,7 @@ class Models:
     canvas_h: int
     canvas_w: int
     diffusion: Any
+    guide_model: Any = None  # --autoguide-ckpt
 
     @property
     def latent_channels(self) -> int:
@@ -1395,6 +1442,7 @@ def load_models(args: Any) -> Models:
         except Exception as e:
             print(f"Inference: torch.compile skipped ({e}).", file=sys.stderr)
     _apply_loras(args, model)
+    guide_model = load_guide_model(args, cfg, device)
 
     tokenizer, text_encoder, text_bundle = _load_text_encoders(cfg, fusion_sd, device)
     try:
@@ -1470,6 +1518,7 @@ def load_models(args: Any) -> Models:
         canvas_h=int(canvas_h),
         canvas_w=int(canvas_w),
         diffusion=diffusion,
+        guide_model=guide_model,
     )
 
 
@@ -1692,6 +1741,18 @@ def _control_kwargs(args: Any, m: Any, cond: dict, num_gen: int) -> None:
 
     default_type = str(getattr(args, "control_type", "auto") or "auto")
     default_scale = float(getattr(args, "control_scale", 0.85))
+    wants_control = (
+        bool(args.control_image)
+        or bool(getattr(args, "control", None))
+        or getattr(args, "_box_layout_spec", None) is not None
+    )
+    model = getattr(m, "model", None)
+    if wants_control and model is not None and getattr(model, "control_encoder", None) is None:
+        print(
+            "Warning: control inputs ignored; this checkpoint has no control encoder (train with --control-cond-dim).",
+            file=sys.stderr,
+        )
+        return
     specs: list[tuple[str, str, float]] = []
     if args.control_image:
         specs.append((str(args.control_image), default_type, default_scale))
@@ -1824,12 +1885,25 @@ def _auto_init_from_dissection(args: Any, m: Any) -> None:
         )
 
 
-def _noise_to(diffusion: Any, z0: torch.Tensor, t_start: int, num_timesteps: int, flow: bool) -> torch.Tensor:
-    """Forward-noise a clean latent to ``t_start`` (VP ``q_sample`` or the flow interpolation)."""
+def _noise_to(
+    diffusion: Any, z0: torch.Tensor, t_start: int, num_timesteps: int, flow: bool, noise: torch.Tensor
+) -> torch.Tensor:
+    """Forward-noise a clean latent to ``t_start`` with ``noise`` (VP ``q_sample`` or the flow interpolation)."""
     if flow:
         s0 = float(t_start) / float(max(num_timesteps - 1, 1))
-        return (1.0 - s0) * z0 + s0 * torch.randn_like(z0)
-    return diffusion.q_sample(z0, torch.tensor([t_start], device=z0.device).expand(z0.shape[0]))
+        return (1.0 - s0) * z0 + s0 * noise
+    return diffusion.q_sample(z0, torch.tensor([t_start], device=z0.device).expand(z0.shape[0]), noise=noise)
+
+
+def _vary_start(args: Any, noise: torch.Tensor, num_gen: int) -> torch.Tensor:
+    """``--variation-seed`` on the forward noise of an img2img / from-z / inpaint start, one variation per image
+    (the noise is drawn once and shared by the batch, as without variation)."""
+    kw = variation_kwargs(args)
+    if not kw:
+        return noise
+    from diffusion.gaussian_diffusion import variation_noise
+
+    return variation_noise(noise.expand(num_gen, *noise.shape[1:]), kw["variation_seed"], kw["variation_strength"])
 
 
 def _resume_from_state(path: str, args: Any, m: Any, init: InitLatents, num_gen: int) -> InitLatents:
@@ -1876,6 +1950,8 @@ def prepare_init_latents(args: Any, m: Any, num_gen: int) -> InitLatents:
         flow = False
     init = InitLatents(flow=flow, num_timesteps=num_timesteps)
     if getattr(args, "resume_state", ""):
+        if variation_kwargs(args):
+            raise ValueError("--variation-seed varies starting noise; --resume-state starts from a saved latent")
         return _resume_from_state(args.resume_state, args, m, init, num_gen)
     if not (args.init_latent or args.init_image):
         return init
@@ -1886,7 +1962,9 @@ def prepare_init_latents(args: Any, m: Any, num_gen: int) -> InitLatents:
         z = _maybe_rae_to_dit(
             (z.unsqueeze(0) if z.dim() == 3 else z).to(device=m.device, dtype=torch.float32), m.ae_type, m.rae_bridge
         )
-        init.x_init = _noise_to(m.diffusion, z, t_start, num_timesteps, flow)
+        init.x_init = _noise_to(
+            m.diffusion, z, t_start, num_timesteps, flow, _vary_start(args, torch.randn_like(z), num_gen)
+        )
         print(f"From-z: strength={args.strength} -> t_start={t_start}")
     else:
         img = _load_rgb_tensor(args.init_image, m.canvas_w, m.canvas_h).unsqueeze(0).to(m.device, torch.float32)
@@ -1904,21 +1982,23 @@ def prepare_init_latents(args: Any, m: Any, num_gen: int) -> InitLatents:
             )
             t_b = torch.tensor([t_start], device=m.device).expand(z0.shape[0])
             noise_known = torch.randn_like(z0)
+            known = m.diffusion.q_sample(z0, t_b, noise=noise_known)
             if args.inpaint_mode == "mdm":
                 # MDM-style fill-in: known and masked regions get different forward noise at t_start, and the
                 # sampler re-imposes q_sample(x0_known, t) on the known region after every step.
-                x_masked = m.diffusion.q_sample(z0, t_b, noise=torch.randn_like(z0))
-                init.x_init = mask * x_masked + (1 - mask) * m.diffusion.q_sample(z0, t_b, noise=noise_known)
+                x_masked = m.diffusion.q_sample(z0, t_b, noise=_vary_start(args, torch.randn_like(z0), num_gen))
+                init.x_init = mask * x_masked + (1 - mask) * known
                 init.inpaint_mask, init.inpaint_x0, init.inpaint_noise = mask, z0, noise_known
             else:
-                init.x_init = mask * noise_known + (1 - mask) * m.diffusion.q_sample(z0, t_b, noise=noise_known)
+                init.x_init = mask * _vary_start(args, noise_known, num_gen) + (1 - mask) * known
             print(f"Inpainting: strength={args.strength} -> t_start={t_start}")
         else:
-            init.x_init = _noise_to(m.diffusion, z0, t_start, num_timesteps, flow)
+            noise = _vary_start(args, torch.randn_like(z0), num_gen)
+            init.x_init = _noise_to(m.diffusion, z0, t_start, num_timesteps, flow, noise)
             print(f"Img2img: strength={args.strength} -> t_start={t_start}")
-    if init.x_init.shape[0] != num_gen:
-        for name in ("x_init", "inpaint_x0", "inpaint_noise", "inpaint_mask"):
-            t = getattr(init, name)
-            if t is not None:
-                setattr(init, name, t.expand(num_gen, -1, -1, -1))
+    # A varied start already holds one row per image; the latents it was noised from are still shared.
+    for name in ("x_init", "inpaint_x0", "inpaint_noise", "inpaint_mask"):
+        t = getattr(init, name)
+        if t is not None and t.shape[0] != num_gen:
+            setattr(init, name, t.expand(num_gen, -1, -1, -1))
     return init

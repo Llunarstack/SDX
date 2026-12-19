@@ -31,7 +31,7 @@ NATIVE = REPO_ROOT / "native"
 _RUST_TARGET = NATIVE / "rust" / "target"
 
 # ctypes libraries loaded by ``sdx_native.ffi``: ``native/cpp`` targets and the ``native/rust`` cdylib.
-SHARED_LIBRARIES: tuple[str, ...] = ("sdx_cpu", "sdx_cuda", "sdx_rs")
+SHARED_LIBRARIES: tuple[str, ...] = ("sdx_cpu", "sdx_c", "sdx_cuda", "sdx_hlsl", "sdx_rs")
 
 
 def _exe(base: Path, name: str) -> Path | None:

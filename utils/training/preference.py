@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
-from utils.safety.minor_guard import reasons
+from utils.safety.minor_guard import is_sexual, reasons, require_training_image_allowed
 
 # ==================================================================================================
 # preference_jsonl: Pairwise preference rows for Diffusion-DPO (``python -m scripts.tools trainers dpo``).
@@ -233,6 +233,9 @@ class PreferenceImageDataset(torch.utils.data.Dataset):
             raise FileNotFoundError(f"Win image not found: {wp}")
         if not lp.is_file():
             raise FileNotFoundError(f"Lose image not found: {lp}")
+        sexual = is_sexual(r.prompt)
+        require_training_image_allowed(str(wp), sexual=sexual)
+        require_training_image_allowed(str(lp), sexual=sexual)
         return {
             "win": _load_rgb_tensor(wp, self.image_size),
             "lose": _load_rgb_tensor(lp, self.image_size),

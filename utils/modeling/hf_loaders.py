@@ -102,12 +102,21 @@ _LOG = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+def _warn_failed(label: str, exc: BaseException) -> None:
+    """Log a failed optional model load or inference; the caller then returns its documented fallback.
+
+    Every wrapper here degrades to ``""`` / ``None`` / ``[]`` on failure, so without this line a
+    broken model (bad weights, OOM, version skew) is indistinguishable from "nothing found".
+    """
+    _LOG.warning("%s failed: %s: %s", label, type(exc).__name__, exc)
+
+
 def _safe_infer(label: str, fn: Callable[[], _T], default: _T) -> _T:
     """Run optional HF inference; log failures instead of silent empty returns."""
     try:
         return fn()
     except Exception as exc:
-        _LOG.warning("%s failed: %s: %s", label, type(exc).__name__, exc)
+        _warn_failed(label, exc)
         return default
 
 
@@ -226,7 +235,8 @@ def caption_kosmos2(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=64)
         return proc.decode(out[0], skip_special_tokens=True).strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_kosmos2", exc)
         return ""
 
 
@@ -252,7 +262,8 @@ def ocr_trocr(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=128)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("ocr_trocr", exc)
         return ""
 
 
@@ -285,7 +296,8 @@ def depth_map(path: str, output_path: str, *, device: str = "cuda", prefer: str 
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         depth.save(output_path)
         return output_path
-    except Exception:
+    except Exception as exc:
+        _warn_failed("depth_map", exc)
         return ""
 
 
@@ -314,7 +326,8 @@ def score_hpsv2(rgb_uint8: np.ndarray, prompt: str, *, device: str = "cuda") -> 
             logits = model(**inputs).logits_per_image
         score = float(logits.item())
         return float(torch.sigmoid(torch.tensor((score - 25.0) / 5.0)).item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_hpsv2", exc)
         return None
 
 
@@ -342,7 +355,8 @@ def score_pickscore(rgb_uint8: np.ndarray, prompt: str, *, device: str = "cuda")
             logits = model(**inputs).logits_per_image
         score = float(logits.item())
         return float(torch.sigmoid(torch.tensor((score - 25.0) / 5.0)).item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_pickscore", exc)
         return None
 
 
@@ -370,7 +384,8 @@ def score_clip_h14(rgb_uint8: np.ndarray, prompt: str, *, device: str = "cuda") 
             logits = model(**inputs).logits_per_image
         score = float(logits.item())
         return float(torch.sigmoid(torch.tensor(score / 10.0)).item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_clip_h14", exc)
         return None
 
 
@@ -398,7 +413,8 @@ def score_onealign(rgb_uint8: np.ndarray, *, prompt: str = "", device: str = "cu
                 raw = model.predict(pil)
                 return float(np.clip(float(raw), 0.0, 1.0))
         return None
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_onealign", exc)
         return None
 
 
@@ -427,7 +443,8 @@ def score_cafe_aesthetic(rgb_uint8: np.ndarray, *, device: str = "cuda") -> floa
         # Higher class index often maps to higher aesthetic in binary/multi-class heads.
         score = float(probs[0, -1].item()) if probs.shape[-1] > 1 else float(probs[0, 0].item())
         return score
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_cafe_aesthetic", exc)
         return None
 
 
@@ -461,7 +478,8 @@ def score_perceptclip(rgb_uint8: np.ndarray, *, prompt: str = "", device: str = 
             return None
         score = float(logits.squeeze().item())
         return float(torch.sigmoid(torch.tensor(score / 10.0)).item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_perceptclip", exc)
         return None
 
 
@@ -485,7 +503,8 @@ def score_image_reward(rgb_uint8: np.ndarray, prompt: str, *, device: str = "cud
         pil = Image.fromarray(rgb_uint8)
         raw = float(model.score(prompt, pil))
         return float(torch.sigmoid(torch.tensor(raw / 2.0)).item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_image_reward", exc)
         return None
 
 
@@ -512,7 +531,8 @@ def caption_git(path: str, *, device: str = "cuda", variant: str = "base") -> st
         with torch.no_grad():
             out = model.generate(pixel_values=inputs.pixel_values, max_new_tokens=64)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_git", exc)
         return ""
 
 
@@ -539,7 +559,8 @@ def caption_smolvlm2(path: str, *, user_prompt: str = "", device: str = "cuda") 
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=120)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_smolvlm2", exc)
         return ""
 
 
@@ -574,7 +595,8 @@ def detect_grounding_dino(path: str, queries: list[str], *, device: str = "cuda"
             return []
         labels = results[0].get("labels", [])
         return [str(x) for x in labels if str(x)]
-    except Exception:
+    except Exception as exc:
+        _warn_failed("detect_grounding_dino", exc)
         return []
 
 
@@ -607,7 +629,8 @@ def ocr_got(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=256)
         return tok.decode(out[0], skip_special_tokens=True).strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("ocr_got", exc)
         return ""
 
 
@@ -630,7 +653,8 @@ def marigold_depth_map(path: str, output_path: str, *, device: str = "cuda") -> 
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         depth.save(output_path)
         return output_path
-    except Exception:
+    except Exception as exc:
+        _warn_failed("marigold_depth_map", exc)
         return ""
 
 
@@ -658,7 +682,8 @@ def score_siglip2(rgb_uint8: np.ndarray, prompt: str, *, device: str = "cuda") -
             logits = model(**inputs).logits_per_image
         score = float(logits.item())
         return float(torch.sigmoid(torch.tensor(score / 10.0)).item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_siglip2", exc)
         return None
 
 
@@ -688,7 +713,8 @@ def score_nsfw_probability(rgb_uint8: np.ndarray, *, device: str = "cuda") -> fl
         # Label 1 is typically nsfw for Falconsai model.
         idx = 1 if probs.shape[-1] > 1 else 0
         return float(probs[0, idx].item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_nsfw_probability", exc)
         return None
 
 
@@ -715,7 +741,8 @@ def caption_llava(path: str, *, user_prompt: str = "", device: str = "cuda") -> 
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=120)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_llava", exc)
         return ""
 
 
@@ -740,7 +767,8 @@ def caption_internvl2(path: str, *, user_prompt: str = "", device: str = "cuda")
         if hasattr(model, "chat"):
             return str(model.chat(tok, img, prompt, generation_config={"max_new_tokens": 120})).strip()
         return ""
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_internvl2", exc)
         return ""
 
 
@@ -766,7 +794,8 @@ def caption_blip2_flan(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=80)
         return proc.decode(out[0], skip_special_tokens=True).strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_blip2_flan", exc)
         return ""
 
 
@@ -795,7 +824,8 @@ def caption_qwen25_vl(path: str, *, user_prompt: str = "", device: str = "cuda")
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=120)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_qwen25_vl", exc)
         return ""
 
 
@@ -829,7 +859,8 @@ def score_clip_iqa(rgb_uint8: np.ndarray, *, device: str = "cuda") -> float | No
             else float(logits.squeeze().item())
         )
         return float(np.clip(raw / 10.0, 0.0, 1.0))
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_clip_iqa", exc)
         return None
 
 
@@ -857,7 +888,8 @@ def score_watermark_probability(rgb_uint8: np.ndarray, *, device: str = "cuda") 
         probs = torch.softmax(logits, dim=-1)
         idx = 1 if probs.shape[-1] > 1 else 0
         return float(probs[0, idx].item())
-    except Exception:
+    except Exception as exc:
+        _warn_failed("score_watermark_probability", exc)
         return None
 
 
@@ -884,7 +916,8 @@ def caption_llava_v16(path: str, *, user_prompt: str = "", device: str = "cuda")
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=120)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_llava_v16", exc)
         return caption_llava(path, user_prompt=user_prompt, device=device)
 
 
@@ -911,7 +944,8 @@ def caption_paligemma2(path: str, *, user_prompt: str = "", device: str = "cuda"
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=100)
         return proc.decode(out[0], skip_special_tokens=True).strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_paligemma2", exc)
         return ""
 
 
@@ -938,7 +972,8 @@ def caption_vit_gpt2_coco(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=64)
         return tok.decode(out[0], skip_special_tokens=True).strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_vit_gpt2_coco", exc)
         return ""
 
 
@@ -967,7 +1002,8 @@ def caption_qwen25_vl_7b(path: str, *, user_prompt: str = "", device: str = "cud
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=120)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_qwen25_vl_7b", exc)
         return ""
 
 
@@ -991,7 +1027,8 @@ def normals_map(path: str, output_path: str, *, device: str = "cuda") -> str:
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         normal.save(output_path)
         return output_path
-    except Exception:
+    except Exception as exc:
+        _warn_failed("normals_map", exc)
         return ""
 
 
@@ -1018,7 +1055,8 @@ def caption_vit_gpt2(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=64)
         return tok.decode(out[0], skip_special_tokens=True).strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_vit_gpt2", exc)
         return ""
 
 
@@ -1045,7 +1083,8 @@ def caption_smolvlm(path: str, *, user_prompt: str = "", device: str = "cuda") -
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=100)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("caption_smolvlm", exc)
         return ""
 
 
@@ -1071,7 +1110,8 @@ def ocr_trocr_handwritten(path: str, *, device: str = "cuda") -> str:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=128)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("ocr_trocr_handwritten", exc)
         return ""
 
 
@@ -1115,7 +1155,8 @@ def detect_owlv2(path: str, queries: list[str], *, device: str = "cuda", thresho
                 if label not in hits:
                     hits.append(label)
         return hits
-    except Exception:
+    except Exception as exc:
+        _warn_failed("detect_owlv2", exc)
         return []
 
 
@@ -1172,7 +1213,8 @@ def caption_image_chain(
                         creativity_level=0.3,
                     )
                     cap = (result.image_description or result.enriched_prompt or "").strip()
-                except Exception:
+                except Exception as exc:
+                    _warn_failed("caption_image_chain", exc)
                     cap = ""
         elif name == "blip2":
             cap = caption_blip2(path, device=device)
@@ -1247,7 +1289,8 @@ def _caption_qwen2_vl(path: str, *, user_prompt: str, device: str, size: str = "
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=120)
         return proc.batch_decode(out, skip_special_tokens=True)[0].strip()
-    except Exception:
+    except Exception as exc:
+        _warn_failed("_caption_qwen2_vl", exc)
         return ""
 
 
@@ -1301,7 +1344,8 @@ def extract_pil_proxy(path: str, output_path: str, control_type: str) -> str:
         return ""
     try:
         img = Image.open(path).convert("RGB")
-    except Exception:
+    except Exception as exc:
+        _warn_failed("extract_pil_proxy", exc)
         return ""
     if kind == "canny":
         out = img.convert("L").filter(ImageFilter.FIND_EDGES)
@@ -1348,16 +1392,16 @@ def extract_control_maps_batch(
                     out = marigold_depth_map(str(path), str(dest), device=device)
                     if out:
                         maps["depth"] = out
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_failed("extract_control_maps_batch/depth", exc)
         elif key == "normals":
             try:
                 dest = out_dir / f"{stem}_normals.png"
                 out = normals_map(str(path), str(dest), device=device)
                 if out:
                     maps["normals"] = out
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn_failed("extract_control_maps_batch/normals", exc)
 
     return maps
 

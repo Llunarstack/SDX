@@ -4,9 +4,33 @@ Release notes, newest first. Each version keeps its full notes followed by the s
 
 ---
 
-## SDX v15 (in progress on `release/v15`) — Genesis Image Spine
+## SDX v15.0.0 — Genesis Spine, Native Backends & Honest Status
 
-Source branch work toward **executable visual intelligence** for still images. Docs brand remains v14 until a tagged v15.0.0; this section records what landed.
+**Release date:** December 2026  
+**Tag:** [`v15.0.0`](https://github.com/Llunarstack/sdx/releases/tag/v15.0.0)
+
+v15 is a **source release**. It ships the training and sampling framework, the Genesis world contracts, and optional
+Windows-native accelerators. It does not ship a trained SDX checkpoint, and it does not claim that SDX beats another
+image, video, or audio system.
+
+**Versioning:** Docs/README brand **v15**. `pyproject.toml` **15.0.0**. Git tag: **`v15.0.0`**.
+
+### Highlights
+
+- Genesis image spine: world contracts, `.sdx` projects, typography, layers, creative intent, and CPU tools under `python -m scripts.tools genesis`.
+- Image, video, and audio DiT paths remain trainable. Learned quality stays unmeasured until a checkpoint exists.
+- Optional Triton kernels for RMSNorm, LayerNorm, SiLU, GELU, rotate-half RoPE, and VP `q_sample`, with Torch fallback.
+- Native C, C++23, CUDA, Rust, Go, Zig, HLSL, Slang, Julia, Fortran, and C# helpers, each with a fallback when the tool is missing.
+- Optional libraries live in `requirements-perf.txt`. Core `requirements.txt` is unchanged.
+- CPU suite for this release: 2,878 passed.
+
+The Genesis wave notes below are the working log that led to this tag.
+
+---
+
+## SDX v15 working log — Genesis Image Spine
+
+Source branch work toward **executable visual intelligence** for still images. The tagged release is v15.0.0; this section records what landed.
 
 ### What's new (Phase 0–1)
 
@@ -102,12 +126,14 @@ No claim of superiority vs commercial generators; measure with `bench ablate`.
 | **v11** | `v11.0.0` | Regional layout, frontier |
 | **v12** | `v12.0.0` | AI film studio video pipeline |
 | **v13** | `v13.0.0` | VIDEOMAX, RSI, Invention waves, 1700+ tests |
-| **v14** | `v14.0.0` | **Natural-look pass, 100 techniques, Rust kernels, readiness gate, 1750+ tests** |
+| **v15** | `v15.0.0` | **Genesis spine, native backends, optional libraries, honest capability status** |
+| **v14** | `v14.0.0` | Natural-look pass, 100 techniques, Rust kernels, readiness gate, 1750+ tests |
 
 ### Release notes index
 
 | Version | Tag | Document |
 |---------|-----|----------|
+| **v15** | `v15.0.0` | [v15 notes](#sdx-v1500--genesis-spine-native-backends--honest-status) |
 | **v14** | `v14.0.0` | [v14.md](#sdx-v14--natural-look-100-techniques-rust-kernels--training-readiness) · [GitHub](#sdx-v1400--natural-look-100-techniques-rust-kernels--training-readiness) |
 | v13 | `v13.0.0` | [v13.md](#sdx-v13--videomax-rsi-feedback--invention-waves) · [GitHub](#sdx-v1300--videomax-rsi--invention-waves) |
 | v12 | `v12.0.0` | [v12.md](#sdx-v12--ai-film-studio-video-pipeline--frontier-horizon) · [GitHub](#sdx-v1200--ai-film-studio--frontier-horizon) |

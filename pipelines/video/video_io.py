@@ -67,6 +67,39 @@ def probe_video(path: str | Path) -> dict[str, Any]:
     return info
 
 
+def _extract_frames_av(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    max_frames: int | None,
+    fps: float | None,
+    prefix: str,
+) -> list[Path]:
+    import av
+
+    container = av.open(str(video_path))
+    stream = container.streams.video[0]
+    src_fps = float(stream.average_rate) if stream.average_rate else 24.0
+    step = 1
+    if fps is not None and fps > 0 and src_fps > 0:
+        step = max(1, int(round(src_fps / fps)))
+    paths: list[Path] = []
+    saved = 0
+    for i, frame in enumerate(container.decode(stream)):
+        if i % step:
+            continue
+        fp = out_dir / f"{prefix}_{saved + 1:06d}.png"
+        frame.to_image().save(fp)
+        paths.append(fp)
+        saved += 1
+        if max_frames is not None and saved >= max_frames:
+            break
+    container.close()
+    if not paths:
+        raise RuntimeError(f"av decoded no frames from {video_path}")
+    return paths
+
+
 def extract_frames(
     video_path: str | Path,
     out_dir: str | Path,
@@ -91,9 +124,13 @@ def extract_frames(
         paths = sorted(out.glob(f"{prefix}_*.png"))
         return paths
     try:
+        return _extract_frames_av(p, out, max_frames=max_frames, fps=fps, prefix=prefix)
+    except Exception:
+        pass
+    try:
         import cv2
     except ImportError as exc:
-        raise RuntimeError("ffmpeg not found and cv2 unavailable") from exc
+        raise RuntimeError("ffmpeg not found and cv2/av unavailable") from exc
     cap = cv2.VideoCapture(str(p))
     if not cap.isOpened():
         raise RuntimeError(f"cannot open video: {p}")

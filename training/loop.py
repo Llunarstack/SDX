@@ -25,7 +25,7 @@ from diffusion.flow_matching import flow_matching_per_sample_losses, shift_times
 from diffusion.gaussian_diffusion import offset_noise
 from diffusion.schedules import sample_training_timesteps, sd3_resolution_shift
 from models.attention import create_block_causal_mask_2d
-from models.conditioning import RAELatentBridge
+from models.conditioning import RAELatentBridge, rae_latent_needs_bridge
 from torch.utils.data.distributed import DistributedSampler
 from utils.modeling.encoders import encode_kwargs_for_captions, encode_text, prepare_multi_encoder_kwargs
 from utils.runtime import json_dumps, to_plain_dict
@@ -288,6 +288,20 @@ def _package_versions() -> dict:
     return out
 
 
+def checkpoint_fingerprint(path: str | Path | None) -> dict:
+    """SHA-256 of a resume checkpoint, or an empty record when no file was supplied."""
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {"path": str(p), "missing": True}
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return {"path": str(p), "bytes": p.stat().st_size, "sha256": h.hexdigest()}
+
+
 def write_run_manifest(exp_dir: Path, cfg: TrainConfig, logger: logging.Logger) -> None:
     """Write ``config.train.json`` and ``run_manifest.json`` (command, environment, packages, GPUs, git state, dataset
     fingerprint, resolved config) for reproducibility."""
@@ -297,7 +311,9 @@ def write_run_manifest(exp_dir: Path, cfg: TrainConfig, logger: logging.Logger) 
     cfg_out = exp_dir / "config.train.json"
     manifest_out = exp_dir / "run_manifest.json"
     cfg_dict = to_plain_dict(cfg)
-    cfg_out.write_text(json_dumps(cfg_dict, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+    from utils.world.atomic_write import atomic_write_text
+
+    atomic_write_text(cfg_out, json_dumps(cfg_dict, indent=2, sort_keys=True, ensure_ascii=False))
     try:
         data_fp = dataset_fingerprint(getattr(cfg, "manifest_jsonl", None) or getattr(cfg, "data_path", None))
     except OSError as e:
@@ -309,6 +325,7 @@ def write_run_manifest(exp_dir: Path, cfg: TrainConfig, logger: logging.Logger) 
         "packages": _package_versions(),
         "system": log_system_info(),
         "dataset": data_fp,
+        "resume_checkpoint": checkpoint_fingerprint(getattr(cfg, "resume", None)),
         "config": cfg_dict,
         "cwd": str(Path.cwd()),
         "python": sys.version,
@@ -323,7 +340,7 @@ def write_run_manifest(exp_dir: Path, cfg: TrainConfig, logger: logging.Logger) 
         "git": _safe_git_info(repo_root),
         "config_file": cfg_out.name,
     }
-    manifest_out.write_text(json_dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(manifest_out, json_dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False))
     logger.info(f"Run manifest saved: {manifest_out}")
 
 
@@ -750,7 +767,7 @@ def eval_val_loss(
                 latents = to_train_device(batch["latent_values"], device, dtype=train_dtype)
             else:
                 latents = encode_images_vae(pixel_values, vae, latent_scale).to(dtype=train_dtype)
-            if rae_bridge is not None and latents.shape[1] != 4:
+            if rae_bridge is not None and rae_latent_needs_bridge(int(latents.shape[1]), rae_bridge):
                 latents = rae_bridge.rae_to_dit(latents)
             edit_latents = edit_source_latents(cfg, batch, vae, latent_scale, device, dropout=0.0)
             if edit_latents is not None:
@@ -1037,7 +1054,8 @@ def log_sample_image(
             latent_scale = getattr(cfg, "latent_scale", 0.18215) if ae_type == "kl" else 1.0
             image_size = getattr(cfg, "image_size", 256)
             latent_size = image_size // 8
-            shape = (1, 4, latent_size, latent_size)
+            latent_channels = int(getattr(cfg, "latent_channels", 4) or 4)
+            shape = (1, latent_channels, latent_size, latent_size)
             sample_steps = min(20, getattr(cfg, "num_timesteps", 1000) // 25)
             mk_cond = {"encoder_hidden_states": enc}
             if int(getattr(cfg, "size_embed_dim", 0) or 0) > 0:

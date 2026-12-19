@@ -7,3 +7,6 @@ _experimental/zig/**/.zig-cache/
 _experimental/zig/**/zig-out/
 go/sdx-manifest/sdx-manifest
 go/sdx-manifest/sdx-manifest.exe
+csharp/**/bin/
+csharp/**/obj/
+hlsl/*.dxil
