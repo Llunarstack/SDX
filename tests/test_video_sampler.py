@@ -132,3 +132,77 @@ def test_i2v_output_frame0_is_exactly_the_given_latent():
             _Oracle(_point(1), _point(2)), frames=3, height=4, width=4, steps=3, heun=heun, first_frame_latent=lock
         )
         assert torch.equal(out[:, :, 0], lock)
+
+
+# --- architecture (models/video_dit.py) ------------------------------------------------------------------------
+
+
+def test_temporal_rope_scores_depend_only_on_frame_offset():
+    from models.video_dit import _apply_rope, temporal_rope_tables
+
+    cos, sin = temporal_rope_tables(8, 16, torch.device("cpu"))
+    q, k = torch.randn(1, 1, 1, 16).expand(1, 8, 1, 16), torch.randn(1, 1, 1, 16).expand(1, 8, 1, 16)
+    scores = (_apply_rope(q, cos, sin)[:, :, None] * _apply_rope(k, cos, sin)[:, None]).sum(-1)[0, ..., 0]  # (8, 8)
+    for offset in (0, 1, 3):
+        diag = torch.diagonal(scores, offset)
+        torch.testing.assert_close(diag, diag[:1].expand_as(diag), atol=1e-5, rtol=1e-5)
+
+
+def test_grad_checkpointing_matches_plain_backward():
+    from models.video_dit import PermanentVideoDiT_XS_2
+
+    torch.manual_seed(0)
+    model = PermanentVideoDiT_XS_2(context_dim=8, temporal_rope=True).train()
+    for p in model.parameters():  # leave adaLN-Zero's identity init so every path carries gradient
+        p.data.add_(0.02 * torch.randn_like(p))
+    x, t, ctx = torch.randn(2, 4, 3, 8, 8), torch.tensor([100, 800]), torch.randn(2, 5, 8)
+    grads = []
+    for flag in (False, True):
+        model.grad_checkpointing = flag
+        model.zero_grad()
+        model(x, t, context=ctx).pow(2).mean().backward()
+        grads.append(torch.cat([p.grad.flatten() for p in model.parameters()]))
+    torch.testing.assert_close(grads[0], grads[1], atol=1e-6, rtol=1e-5)
+
+
+def test_causal_model_output_ignores_future_frames():
+    from models.video_dit import VideoDiT_XS_2
+
+    torch.manual_seed(0)
+    model = VideoDiT_XS_2(temporal_rope=True).eval()
+    for p in model.parameters():
+        p.data.add_(0.05 * torch.randn_like(p))
+    x = torch.randn(1, 4, 4, 8, 8)
+    x2 = x.clone()
+    x2[:, :, 2:] = torch.randn(1, 4, 2, 8, 8)
+    with torch.no_grad():
+        a, b = model(x, torch.tensor([300]), causal_temporal=True), model(x2, torch.tensor([300]), causal_temporal=True)
+    torch.testing.assert_close(a[:, :, :2], b[:, :, :2])
+    assert not torch.allclose(a[:, :, 2:], b[:, :, 2:])
+
+
+def test_loader_rebuilds_arch_and_refuses_stale_checkpoints(tmp_path):
+    import pytest
+    from models.video_dit import ARCH_VERSION, VideoDiT_XS_2
+    from pipelines.video.neural_sample import load_video_dit
+
+    model = VideoDiT_XS_2(context_dim=8, temporal_rope=True)
+    sd = model.state_dict()
+    path = tmp_path / "v.pt"
+    torch.save(
+        {
+            "model": sd,
+            "ema": sd,
+            "model_name": "VideoDiT-XS/2",
+            "context_dim": 8,
+            "arch_version": ARCH_VERSION,
+            "arch": model.arch,
+        },
+        path,
+    )
+    loaded = load_video_dit(path, model_name="VideoDiT-S/2", context_dim=768)  # the checkpoint's own names win
+    assert loaded.temporal_rope and loaded.dim == 64 and loaded.context_proj.in_features == 8
+
+    torch.save({"model": sd, "model_name": "VideoDiT-XS/2", "context_dim": 8}, path)  # no version = v1
+    with pytest.raises(ValueError, match="architecture v1"):
+        load_video_dit(path)

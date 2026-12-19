@@ -30,6 +30,20 @@ from pipelines.video.video_io import save_frame_rgb
 # ==================================================================================================
 
 
+def _build_video_dit(model_name: str, context_dim: int, permanent: bool, **arch: Any) -> torch.nn.Module:
+    """A preset from ``VideoDiT_models`` / ``PermanentVideoDiT_models``; unknown names get the S/2 shape."""
+    from models.video_dit import PermanentVideoDiT, PermanentVideoDiT_models, VideoDiT, VideoDiT_models
+
+    if permanent or "Permanent" in model_name:
+        cls, presets = PermanentVideoDiT, PermanentVideoDiT_models
+    else:
+        cls, presets = VideoDiT, VideoDiT_models
+    factory = presets.get(model_name)
+    if factory is None:
+        return cls(dim=256, depth=6, num_heads=4, patch_size=2, context_dim=context_dim, **arch)
+    return factory(context_dim=context_dim, **arch)
+
+
 def load_video_dit(
     ckpt: str | Path | None = None,
     *,
@@ -37,37 +51,39 @@ def load_video_dit(
     context_dim: int = 768,
     device: str | torch.device = "cpu",
     permanent: bool = False,
+    **arch: Any,
 ) -> torch.nn.Module:
-    if permanent or "Permanent" in model_name:
-        from models.video_dit import PermanentVideoDiT, PermanentVideoDiT_models
+    """VideoDiT in eval mode, from a ``trainers video`` checkpoint or freshly initialized.
 
-        factory = PermanentVideoDiT_models.get(model_name)
-        if factory is None:
-            model = PermanentVideoDiT(dim=256, depth=6, num_heads=4, patch_size=2, context_dim=context_dim)
-        else:
-            model = factory(context_dim=context_dim)
-    else:
-        from models.video_dit import VideoDiT, VideoDiT_models
-
-        factory = VideoDiT_models.get(model_name)
-        if factory is None:
-            model = VideoDiT(dim=256, depth=6, num_heads=4, patch_size=2, context_dim=context_dim)
-        else:
-            model = factory(context_dim=context_dim)
+    A trainer checkpoint defines the model: its recorded ``model_name``, ``context_dim`` and ``arch`` options win
+    over the arguments, its EMA weights are loaded (they sample better than the live ones) strictly, and a
+    checkpoint from an older architecture raises instead of half-loading. Any other file (an image DiT
+    checkpoint, a raw state dict) is loaded leniently and ignored if it does not fit, so dry API runs still
+    work. ``arch`` (e.g. ``temporal_rope=True``) goes to the constructor of a fresh model.
+    """
+    raw = None
     if ckpt and Path(ckpt).is_file():
         try:
-            state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-            if isinstance(state, dict) and "state_dict" in state:
-                state = state["state_dict"]
-            # Trainer checkpoints carry live and EMA weights; the EMA ones sample better.
-            for key in ("ema", "model"):
-                if isinstance(state, dict) and isinstance(state.get(key), dict):
-                    state = state[key]
-                    break
+            raw = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+        except Exception:
+            raw = None  # e.g. an image DiT checkpoint pickling config objects: not ours, see above
+    if isinstance(raw, dict) and ("model" in raw or "ema" in raw):
+        from models.video_dit import check_arch
+
+        arch = {**check_arch(raw, str(ckpt)), **arch}
+        model_name = str(raw.get("model_name", model_name))
+        context_dim = int(raw.get("context_dim", context_dim))
+        model = _build_video_dit(model_name, context_dim, "Permanent" in model_name, **arch)
+        model.load_state_dict(raw["ema"] if "ema" in raw else raw["model"])
+        return model.to(device).eval()
+
+    model = _build_video_dit(model_name, context_dim, permanent, **arch)
+    if raw is not None:
+        state = raw["state_dict"] if isinstance(raw, dict) and "state_dict" in raw else raw
+        try:
             model.load_state_dict(state, strict=False)
         except Exception:
-            # Image DiT ckpts are not VideoDiT — keep random init for dry API smoke.
-            pass
+            pass  # not a VideoDiT state dict (e.g. an image DiT): keep the random init for dry runs
     return model.to(device).eval()
 
 

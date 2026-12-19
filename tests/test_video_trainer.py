@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import torch
 from diffusion.flow_matching import flow_time_to_index
 from pipelines.video.neural_sample import load_video_dit
@@ -133,6 +134,9 @@ def test_short_run_checkpoint_loads_and_resumes(tmp_path: Path, capsys):
     assert _video_main([*common, "--steps", "5", "--resume", str(ckpt)]) == 0
     assert "Resumed" in capsys.readouterr().out
     assert torch.load(ckpt, map_location="cpu", weights_only=True)["step"] == 5
+    # Same weights shapes, different behaviour: resuming with another arch option is refused, not silently mixed.
+    with pytest.raises(SystemExit, match="temporal_rope"):
+        _video_main([*common, "--steps", "6", "--resume", str(ckpt), "--temporal-rope"])
 
 
 def test_smoke_path_without_latents(tmp_path: Path):
@@ -214,6 +218,6 @@ def test_overfit_two_clips_drives_loss_down(tmp_path: Path):
     after = _fixed_eval_loss(trained, clips, ctx)
     swapped = _fixed_eval_loss(trained, clips, ctx.flip(0))  # each clip with the other clip's context
     print(f"overfit eval loss: before={before:.4f} after={after:.4f} swapped-context={swapped:.4f}")
-    # Measured on CPU: 2.38 -> 1.03, swapped 2.71 (500 steps reach 0.52); a tiny model memorizing white noise.
-    assert after < 0.55 * before
+    # Measured on CPU: 2.34 -> 0.61, swapped 3.27 (arch v2); a tiny model memorizing white noise.
+    assert after < 0.4 * before
     assert swapped > 2.0 * after  # it learned which clip each context names, not just the data mean

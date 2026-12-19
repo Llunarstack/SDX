@@ -1205,13 +1205,16 @@ def _video_main(argv: list[str]) -> int:
     p.add_argument("--save-every", type=int, default=0, help="Also checkpoint every N steps (0 = only at the end)")
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--permanence-weight", type=float, default=0.1, help="Slot-memory consistency loss weight")
+    p.add_argument("--temporal-rope", action="store_true", help="Rotary frame positions in temporal attention")
+    p.add_argument("--grad-checkpointing", action="store_true", help="Recompute blocks in backward (less memory)")
+    p.add_argument("--compile", action="store_true", help="torch.compile each block (needs a working Triton)")
     p.add_argument("--dry-run", action="store_true", help="Build model + one loss step then exit")
     args = p.parse_args(argv)
 
     import copy
 
     from diffusion.flow_matching import flow_time_to_index, sample_flow_time
-    from models.video_dit import permanence_consistency_loss
+    from models.video_dit import ARCH_VERSION, check_arch, permanence_consistency_loss
     from pipelines.video.neural_sample import load_video_dit
     from training.loop import ema_decay_at, update_ema
 
@@ -1220,13 +1223,21 @@ def _video_main(argv: list[str]) -> int:
     permanent = "Permanent" in str(args.model)
     use_slots = permanent and float(args.permanence_weight) > 0
     model = load_video_dit(
-        None, model_name=args.model, context_dim=args.context_dim, device=device, permanent=permanent
+        None,
+        model_name=args.model,
+        context_dim=args.context_dim,
+        device=device,
+        permanent=permanent,
+        temporal_rope=args.temporal_rope,
     ).train()
+    model.grad_checkpointing = bool(args.grad_checkpointing)
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     step = 0
     if args.resume:
         state = torch.load(args.resume, map_location=device, weights_only=True)
+        if check_arch(state, args.resume) != model.arch:
+            raise SystemExit(f"{args.resume} was trained with {state.get('arch')}, this run asks for {model.arch}")
         model.load_state_dict(state["model"])
         ema.load_state_dict(state.get("ema", state["model"]))
         if "opt" in state:
@@ -1234,6 +1245,9 @@ def _video_main(argv: list[str]) -> int:
         step = int(state.get("step", 0))
         torch.manual_seed(int(args.seed) + step)  # fresh noise, not a replay of the first run's
         print(f"Resumed {args.resume} at step {step}")
+    if args.compile:
+        for block in model.blocks:
+            block.compile()  # in place: parameter names, and so checkpoints, stay unchanged
 
     def loader(paths: list[Path]):
         if not paths:
@@ -1270,6 +1284,8 @@ def _video_main(argv: list[str]) -> int:
                 "step": step,
                 "model_name": args.model,
                 "context_dim": int(args.context_dim),
+                "arch_version": ARCH_VERSION,
+                "arch": model.arch,
             },
         )
 
