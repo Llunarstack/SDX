@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
 from utils.accel.composite import alpha_over
@@ -68,9 +70,43 @@ def test_latentstore_roundtrip(tmp_path):
     from data.latentstore import store_array
 
     src = tmp_path / "lat.npy"
-    np.save(src, np.arange(6, dtype=np.float32).reshape(2, 3))
-    report = store_array(src, tmp_path / "store")
-    assert report["written"]
+    array = np.arange(6, dtype=np.float32).reshape(2, 3)
+    np.save(src, array)
+    raw = src.read_bytes()
+    store = tmp_path / "store"
+    report = store_array(src, store)
+    written = [Path(path) for path in report["written"]]
+    if not written:
+        for key in ("zstd", "lz4", "zarr", "lmdb"):
+            assert report[key] == "not installed"
+        return
+    for path in written:
+        assert path.exists()
+    zst = store / "lat.npy.zst"
+    if zst in written:
+        import zstandard
+
+        assert zstandard.ZstdDecompressor().decompress(zst.read_bytes()) == raw
+    lz4_path = store / "lat.npy.lz4"
+    if lz4_path in written:
+        import lz4.frame
+
+        assert lz4.frame.decompress(lz4_path.read_bytes()) == raw
+    zarr_path = store / "lat.zarr"
+    if zarr_path in written:
+        import zarr
+
+        assert np.array_equal(zarr.load(str(zarr_path)), array)
+    lmdb_dir = store / "lmdb"
+    if lmdb_dir in written:
+        import lmdb
+
+        env = lmdb.open(str(lmdb_dir), readonly=True)
+        try:
+            with env.begin() as txn:
+                assert txn.get(b"lat.npy") == raw
+        finally:
+            env.close()
 
 
 def test_slang_add_optional():
