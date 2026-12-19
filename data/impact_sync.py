@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
-
 from pipelines.impact import Drop, simulate
 
 FPS = 30

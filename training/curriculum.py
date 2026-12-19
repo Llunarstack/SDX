@@ -23,7 +23,13 @@ class Lesson:
 
 
 DEFAULT_CURRICULUM: list[Lesson] = [
-    Lesson("geom_01", "Shapes and perspective", "foundational", ["vanishing points", "proportions"], ["draw_box_perspective"]),
+    Lesson(
+        "geom_01",
+        "Shapes and perspective",
+        "foundational",
+        ["vanishing points", "proportions"],
+        ["draw_box_perspective"],
+    ),
     Lesson("mat_01", "Materials and light", "foundational", ["diffuse", "specular"], ["render_sphere_materials"]),
     Lesson("anat_01", "Basic anatomy", "intermediate", ["limb ratios", "hand topology"], ["hand_joint_check"]),
     Lesson("comp_01", "Composition", "intermediate", ["balance", "negative space"], ["rule_of_thirds_score"]),

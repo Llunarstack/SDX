@@ -7,6 +7,4 @@ from utils.world.width_bbox2 import width_bbox2
 
 
 def perimeter_bbox2(minx: float, miny: float, maxx: float, maxy: float) -> float:
-    return 2.0 * (
-        width_bbox2(minx, miny, maxx, maxy) + height_bbox2(minx, miny, maxx, maxy)
-    )
+    return 2.0 * (width_bbox2(minx, miny, maxx, maxy) + height_bbox2(minx, miny, maxx, maxy))

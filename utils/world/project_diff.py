@@ -38,7 +38,9 @@ def _layer_names(project: Any) -> set[str]:
     return names
 
 
-def diff_projects(a: Any, b: Any, *, hashes_a: dict[str, str] | None = None, hashes_b: dict[str, str] | None = None) -> ProjectDiff:
+def diff_projects(
+    a: Any, b: Any, *, hashes_a: dict[str, str] | None = None, hashes_b: dict[str, str] | None = None
+) -> ProjectDiff:
     na, nb = _layer_names(a), _layer_names(b)
     changed: list[str] = []
     if hashes_a is not None and hashes_b is not None:

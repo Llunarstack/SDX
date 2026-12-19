@@ -13,9 +13,7 @@ SCHEMA_WORLD_V0 = "sdx.world.v0"
 SCHEMA_PROJECT_V0 = "sdx.project.v0"
 
 _LOCK_CHOICES = frozenset({"identity", "geometry", "color", "material", "position", "texture"})
-_LAYER_KINDS = frozenset(
-    {"semantic", "background", "typography", "shadow", "reflection", "adjustment", "latent"}
-)
+_LAYER_KINDS = frozenset({"semantic", "background", "typography", "shadow", "reflection", "adjustment", "latent"})
 
 
 def _unit_interval(x: float) -> float:

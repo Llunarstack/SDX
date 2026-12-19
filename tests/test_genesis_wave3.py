@@ -114,7 +114,9 @@ def test_hypotheses_and_constraints():
     pool.add(Hypothesis("c", "flat light", score=0.5))
     kept = pool.prune(keep=2)
     assert len(kept) == 2 and pool.best() is not None
-    cs = ConstraintSet.from_proof([{"id": "c1", "kind": "count", "requirement": "exactly 3", "evidence": {"expected": 3}}])
+    cs = ConstraintSet.from_proof(
+        [{"id": "c1", "kind": "count", "requirement": "exactly 3", "evidence": {"expected": 3}}]
+    )
     assert cs.items[0].kind == "count"
 
 

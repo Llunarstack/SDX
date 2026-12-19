@@ -82,9 +82,7 @@ def scan_rgb(image: Image.Image | np.ndarray, *, intervene_threshold: float = 0.
         pil = image if isinstance(image, Image.Image) else Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8))
         for hint in scan_corners(pil):
             if hint.suspicious:
-                alerts.append(
-                    ImmuneAlert("watermark_corner", float(hint.contrast), f"suspicious_{hint.corner}")
-                )
+                alerts.append(ImmuneAlert("watermark_corner", float(hint.contrast), f"suspicious_{hint.corner}"))
     except Exception:
         pass
     intervene = any(a.score >= intervene_threshold for a in alerts) or len(alerts) >= 2

@@ -49,7 +49,9 @@ class ThoughtGraph:
         return {"schema": "sdx.thought.v0", "tokens": [t.to_dict() for t in self.tokens]}
 
 
-def thoughts_from_proof_and_world(world_objects: list[dict[str, Any]], proof_items: list[dict[str, Any]]) -> ThoughtGraph:
+def thoughts_from_proof_and_world(
+    world_objects: list[dict[str, Any]], proof_items: list[dict[str, Any]]
+) -> ThoughtGraph:
     g = ThoughtGraph()
     for o in world_objects:
         g.add(

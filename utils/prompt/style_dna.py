@@ -124,7 +124,9 @@ def extract_style_dna(image: Image.Image | str | Path, *, name: str = "extracted
     )
 
 
-def mix_style_dna(a: StyleDNA, b: StyleDNA, weights: dict[str, float] | float = 0.5, *, name: str = "mixed") -> StyleDNA:
+def mix_style_dna(
+    a: StyleDNA, b: StyleDNA, weights: dict[str, float] | float = 0.5, *, name: str = "mixed"
+) -> StyleDNA:
     """Per-attribute mix. ``weights`` may be a global float (portion of B) or per-key B weights."""
     attrs: dict[str, float] = {}
     keys = set(a.attributes) | set(b.attributes) | set(_ATTR_KEYS)

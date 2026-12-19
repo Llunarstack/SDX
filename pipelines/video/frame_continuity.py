@@ -54,16 +54,12 @@ def score_pair(
     hits: list[ContinuityHit] = []
     mean_delta = float(np.abs(ra.mean(axis=(0, 1)) - rb.mean(axis=(0, 1))).mean())
     if mean_delta >= mean_thresh:
-        hits.append(
-            ContinuityHit(0, 1, "mean_jump", mean_delta, f"rgb mean delta {mean_delta:.1f}")
-        )
+        hits.append(ContinuityHit(0, 1, "mean_jump", mean_delta, f"rgb mean delta {mean_delta:.1f}"))
     la, lb = _luma(ra), _luma(rb)
     ea, eb = _edge_energy(la), _edge_energy(lb)
     ratio = max(ea, eb) / max(min(ea, eb), 1e-3)
     if ratio >= edge_ratio and abs(eb - ea) > 5.0:
-        hits.append(
-            ContinuityHit(0, 1, "edge_jump", float(abs(eb - ea)), f"edge {ea:.2f}->{eb:.2f}")
-        )
+        hits.append(ContinuityHit(0, 1, "edge_jump", float(abs(eb - ea)), f"edge {ea:.2f}->{eb:.2f}"))
     flash = float(np.abs(la.mean() - lb.mean()))
     if flash >= flash_thresh:
         hits.append(ContinuityHit(0, 1, "luma_flash", flash, f"luma flash {flash:.1f}"))

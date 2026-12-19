@@ -48,9 +48,7 @@ def parse_text_layer_spec(spec: str) -> TextLayerSpec:
     s = str(spec).strip()
     m = _SPEC_RE.match(s)
     if not m:
-        raise ValueError(
-            f"text layer spec must look like 'CAFE@100,200,64[,font.ttf]', got {spec!r}"
-        )
+        raise ValueError(f"text layer spec must look like 'CAFE@100,200,64[,font.ttf]', got {spec!r}")
     font = (m.group("font") or "").strip()
     return TextLayerSpec(
         text=m.group("text"),

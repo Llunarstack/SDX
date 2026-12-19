@@ -27,11 +27,7 @@ def matte_bbox(
     for y in range(h):
         for x in range(w):
             r, g, b = pix[x, y]
-            if (
-                abs(r - fill[0]) > fill_tol
-                or abs(g - fill[1]) > fill_tol
-                or abs(b - fill[2]) > fill_tol
-            ):
+            if abs(r - fill[0]) > fill_tol or abs(g - fill[1]) > fill_tol or abs(b - fill[2]) > fill_tol:
                 found = True
                 left = min(left, x)
                 top = min(top, y)

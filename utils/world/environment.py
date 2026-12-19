@@ -25,7 +25,12 @@ class EnvironmentEdit:
         return ", ".join(bits)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"season": self.season, "age_years": self.age_years, "weather": self.weather, "prompt_patch": self.prompt_patch()}
+        return {
+            "season": self.season,
+            "age_years": self.age_years,
+            "weather": self.weather,
+            "prompt_patch": self.prompt_patch(),
+        }
 
 
 def apply_season(prompt: str, season: Season) -> str:
@@ -35,4 +40,8 @@ def apply_season(prompt: str, season: Season) -> str:
 
 
 def apply_aging(prompt: str, years: float) -> str:
-    return apply_season(prompt, "autumn") if False else f"{prompt.rstrip(', ')}; weathered after {years:g} years, worn surfaces, dust on upward faces"
+    return (
+        apply_season(prompt, "autumn")
+        if False
+        else f"{prompt.rstrip(', ')}; weathered after {years:g} years, worn surfaces, dust on upward faces"
+    )

@@ -5,9 +5,30 @@ from __future__ import annotations
 import hashlib
 
 _WORDS = (
-    "amber", "basin", "cedar", "delta", "ember", "flint", "grove", "haven",
-    "ivory", "jade", "keel", "lunar", "moss", "north", "opal", "prism",
-    "quartz", "ridge", "sable", "tide", "umbra", "vale", "willow", "zenith",
+    "amber",
+    "basin",
+    "cedar",
+    "delta",
+    "ember",
+    "flint",
+    "grove",
+    "haven",
+    "ivory",
+    "jade",
+    "keel",
+    "lunar",
+    "moss",
+    "north",
+    "opal",
+    "prism",
+    "quartz",
+    "ridge",
+    "sable",
+    "tide",
+    "umbra",
+    "vale",
+    "willow",
+    "zenith",
 )
 
 

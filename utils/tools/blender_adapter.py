@@ -54,7 +54,7 @@ def find_blender(explicit: str | None = None) -> str | None:
 
 def _worker_script() -> str:
     """Blender Python that renders a simple scene to OpenEXR-less PNG passes via eevee/workbench."""
-    return r'''
+    return r"""
 import bpy
 import math
 import sys
@@ -157,7 +157,7 @@ joints = {
 }
 (out_dir / "joints.json").write_text(json.dumps(joints), encoding="utf-8")
 print("SDX_BLENDER_OK", out_dir)
-'''
+"""
 
 
 def _project_joints_to_pose_png(joints_path: Path, out_png: Path, size: tuple[int, int]) -> None:

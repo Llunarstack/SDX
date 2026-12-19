@@ -19,6 +19,7 @@ def iter_events(path: str | Path) -> Iterator[dict[str, Any]]:
     path = Path(path)
     if not path.is_file():
         return iter(())
+
     def _gen() -> Iterator[dict[str, Any]]:
         with path.open(encoding="utf-8") as f:
             for line in f:
@@ -28,4 +29,5 @@ def iter_events(path: str | Path) -> Iterator[dict[str, Any]]:
                 obj = json.loads(line)
                 if isinstance(obj, dict):
                     yield obj
+
     return _gen()

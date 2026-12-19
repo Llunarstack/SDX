@@ -108,5 +108,7 @@ class BacktrackController:
         if len(self.branch.snapshots) > self.max_keep:
             self.branch.snapshots = self.branch.snapshots[-self.max_keep :]
 
-    def rewind(self, current: torch.Tensor, to_step: int, mask: Image.Image | np.ndarray | torch.Tensor) -> torch.Tensor:
+    def rewind(
+        self, current: torch.Tensor, to_step: int, mask: Image.Image | np.ndarray | torch.Tensor
+    ) -> torch.Tensor:
         return backtrack_region(current, self.branch, to_step=to_step, mask=mask)

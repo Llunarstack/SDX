@@ -55,7 +55,9 @@ def route_request(intent: str, *, context: dict[str, Any] | None = None) -> Tool
     if "ocr" in s or "spell" in s or "read the text" in s:
         return ToolDecision(ToolKind.OCR_VERIFY, "verify rendered text", prefer_deterministic=True)
     if any(k in s for k in ("pose", "depth", "normal", "blender", "skeleton", "rig")):
-        return ToolDecision(ToolKind.BLENDER_CONTROLS, "geometry references from Blender/synthetic", prefer_deterministic=True)
+        return ToolDecision(
+            ToolKind.BLENDER_CONTROLS, "geometry references from Blender/synthetic", prefer_deterministic=True
+        )
     if any(k in s for k in ("split object", "segment", "mask object", "objectspace")):
         return ToolDecision(ToolKind.OBJECTSPACE_SPLIT, "ObjectSpace masks", prefer_deterministic=False)
     if any(k in s for k in ("regen", "inpaint", "replace object", "fix hand", "fix face")):
@@ -114,11 +116,17 @@ def execute_decision(decision: ToolDecision, **kwargs: Any) -> dict[str, Any]:
             height=int(kwargs.get("height") or 512),
             blender_bin=kwargs.get("blender_bin"),
         )
-        return {"status": result.status, "passes": {k: str(v) for k, v in result.passes.items()}, "message": result.message}
+        return {
+            "status": result.status,
+            "passes": {k: str(v) for k, v in result.passes.items()},
+            "message": result.message,
+        }
     if tool == ToolKind.OBJECTSPACE_SPLIT:
         from utils.generation.objectspace import split_objects
 
-        doc = split_objects(kwargs["image"], kwargs["out"], labels=kwargs.get("labels") or (), boxes=kwargs.get("boxes") or ())
+        doc = split_objects(
+            kwargs["image"], kwargs["out"], labels=kwargs.get("labels") or (), boxes=kwargs.get("boxes") or ()
+        )
         return {"status": "ok", "doc": doc}
     if tool == ToolKind.LAYER_COMPOSE:
         from utils.generation.layers import composite_layers

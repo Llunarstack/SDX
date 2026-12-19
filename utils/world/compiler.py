@@ -200,7 +200,9 @@ def world_from_blueprint(
     return WorldState(objects=objects), proof
 
 
-def world_from_prompt(prompt: str, *, negative: str = "", width: int = 0, height: int = 0) -> tuple[WorldState, VisualProof]:
+def world_from_prompt(
+    prompt: str, *, negative: str = "", width: int = 0, height: int = 0
+) -> tuple[WorldState, VisualProof]:
     """Plan a blueprint from a prompt, then compile WorldIR + proof."""
     from utils.prompt.blueprint import plan_blueprint
 

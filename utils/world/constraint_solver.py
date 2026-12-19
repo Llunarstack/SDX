@@ -40,9 +40,7 @@ def resolve_overlaps(
     step: float = 2.0,
 ) -> list[AABB]:
     """Push overlapping boxes apart along the vector between centers; clamp to canvas."""
-    out = [
-        AABB(b.id, b.x0, b.y0, b.x1, b.y1) for b in boxes
-    ]
+    out = [AABB(b.id, b.x0, b.y0, b.x1, b.y1) for b in boxes]
     for _ in range(iterations):
         moved = False
         for i in range(len(out)):

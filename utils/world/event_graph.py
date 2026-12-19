@@ -50,7 +50,11 @@ class EventGraph:
         return Timeline(events=tuple(e.to_timeline_event() for e in self.events))
 
     def to_dict(self) -> dict[str, Any]:
-        return {"schema": "sdx.events.v0", "timeline_schema": SCHEMA_TIMELINE, "events": [e.to_dict() for e in self.events]}
+        return {
+            "schema": "sdx.events.v0",
+            "timeline_schema": SCHEMA_TIMELINE,
+            "events": [e.to_dict() for e in self.events],
+        }
 
 
 def example_glass_drop() -> EventGraph:

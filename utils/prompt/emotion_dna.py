@@ -58,7 +58,9 @@ def blend_with_image(dna: EmotionDNA, image: Image.Image) -> EmotionDNA:
     total = sum(scores.values()) or 1.0
     scores = {k: v / total for k, v in scores.items()}
     primary = max(scores, key=scores.get) if scores else dna.primary
-    return EmotionDNA(primary=primary, scores=scores, tags=sorted({*dna.tags, primary}), meta={"source": "prompt+image"})
+    return EmotionDNA(
+        primary=primary, scores=scores, tags=sorted({*dna.tags, primary}), meta={"source": "prompt+image"}
+    )
 
 
 def save_emotion_dna(dna: EmotionDNA, path: str | Path) -> Path:

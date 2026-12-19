@@ -8,7 +8,4 @@ from pipelines.video.sliding_reduce import sliding_reduce
 
 
 def window_mean(frames: Sequence[float], size: int) -> list[float]:
-    return [
-        float(v) / float(size)
-        for v in sliding_reduce([float(x) for x in frames], size, sum)
-    ]
+    return [float(v) / float(size) for v in sliding_reduce([float(x) for x in frames], size, sum)]

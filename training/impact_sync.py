@@ -9,9 +9,8 @@ from time import perf_counter
 
 import numpy as np
 import torch
-from torch import nn
-
 from data.impact_sync import FPS, TICKS, Pairs, families, generate
+from torch import nn
 
 
 @dataclass(frozen=True)
@@ -84,13 +83,17 @@ def _trial(
             times.append(perf_counter() - start)
     if not np.isfinite(prob).all() or not np.isfinite(stress_prob).all():
         raise FloatingPointError("non-finite held-out predictions")
-    return prob, stress_prob, {
-        "seed": seed,
-        "train_seconds": elapsed,
-        "test_batch_ms": 1000 * median(times),
-        "accuracy": float(np.mean((prob >= 0.5) == test.aligned)),
-        "half_frame_accuracy": float(np.mean((stress_prob >= 0.5) == stress.aligned)),
-    }
+    return (
+        prob,
+        stress_prob,
+        {
+            "seed": seed,
+            "train_seconds": elapsed,
+            "test_batch_ms": 1000 * median(times),
+            "accuracy": float(np.mean((prob >= 0.5) == test.aligned)),
+            "half_frame_accuracy": float(np.mean((stress_prob >= 0.5) == stress.aligned)),
+        },
+    )
 
 
 def _summary(prob: np.ndarray, test: Pairs) -> dict:

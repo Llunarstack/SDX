@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
-
 from utils.world.timeline import Event, Timeline
 
 GRAVITY = 9.81
@@ -63,7 +62,7 @@ def simulate(drop: Drop) -> Clip:
     times = np.arange(math.ceil(DURATION * clock.fps)) / float(clock.fps)
     elapsed = np.maximum(0, times - float(clock.at("release")))
     heights = np.maximum(0, drop.height_m - 0.5 * GRAVITY * elapsed**2)
-    heights[clock.frame("contact"):] = 0
+    heights[clock.frame("contact") :] = 0
     audio = np.zeros(DURATION * clock.sample_rate, dtype=np.float32)
     _ring(audio, clock.sample("sound"), clock.sample_rate, drop.material, speed)
     return Clip(clock, heights, audio)

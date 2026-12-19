@@ -1159,7 +1159,9 @@ def _video_main(argv: list[str]) -> int:
 
     if dataset:
         print(f"clips={len(dataset)} context={'sidecars' if dataset.context_dim else 'unconditional'}")
-        batches = DataLoader(dataset, batch_size=args.batch, shuffle=True, generator=torch.Generator().manual_seed(args.seed))
+        batches = DataLoader(
+            dataset, batch_size=args.batch, shuffle=True, generator=torch.Generator().manual_seed(args.seed)
+        )
     else:
         print("Dry run on synthetic clips, no checkpoint will be written.")
         batches = [(torch.randn(args.batch, 4, 8, 16, 16), torch.empty(0))]

@@ -130,7 +130,5 @@ def convene(
         elif role == "emotion":
             report.advice.append(role_emotion(image, intent))
         else:
-            report.advice.append(
-                CouncilAdvice(role=role, severity="info", message=f"unknown role skipped: {role}")
-            )
+            report.advice.append(CouncilAdvice(role=role, severity="info", message=f"unknown role skipped: {role}"))
     return report

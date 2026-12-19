@@ -16,6 +16,4 @@ def kurtosis_signal(x: np.ndarray) -> float:
         return 0.0
     m4 = float(np.mean((a - m) ** 4))
     g2 = m4 / (s**4) - 3.0
-    return float(
-        ((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 + 6.0)
-    )
+    return float(((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 + 6.0))

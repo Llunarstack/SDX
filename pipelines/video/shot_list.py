@@ -28,7 +28,12 @@ class ShotList:
     shots: list[Shot] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"schema": "sdx.shotlist.v0", "title": self.title, "objective": self.objective, "shots": [s.to_dict() for s in self.shots]}
+        return {
+            "schema": "sdx.shotlist.v0",
+            "title": self.title,
+            "objective": self.objective,
+            "shots": [s.to_dict() for s in self.shots],
+        }
 
 
 def plan_shot_list(objective: str, *, title: str = "untitled") -> ShotList:
@@ -38,7 +43,9 @@ def plan_shot_list(objective: str, *, title: str = "untitled") -> ShotList:
     sl.shots.append(Shot("s1", "WS", "eye", f"Establish world for: {o}", 4.0, "slow_push", "orientation"))
     sl.shots.append(Shot("s2", "MS", "eye", "Introduce subject / conflict", 3.5, "static", "tension"))
     sl.shots.append(Shot("s3", "CU", "slight_low", "Emotional beat / decision", 2.5, "handheld_subtle", "intimacy"))
-    sl.shots.append(Shot("s4", "WS", "high", "Consequence / exit", 3.0, "crane_or_static", "resolution", "fade ambience"))
+    sl.shots.append(
+        Shot("s4", "WS", "high", "Consequence / exit", 3.0, "crane_or_static", "resolution", "fade ambience")
+    )
     if any(k in o.lower() for k in ("chase", "run", "escape")):
         sl.shots.insert(2, Shot("s2b", "MS", "dutch", "Pursuit beat", 2.0, "tracking", "urgency", "footsteps"))
     return sl

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 
 def score_minkowski(a: Sequence[float], b: Sequence[float], p: float = 3.0) -> float:

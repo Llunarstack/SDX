@@ -32,5 +32,7 @@ def scan_corners(image: Image.Image, *, frac: float = 0.12, contrast_thresh: flo
     hints: list[WatermarkHint] = []
     for name, patch in regions.items():
         c = float(patch.std()) / global_std
-        hints.append(WatermarkHint(corner=name, contrast=c, suspicious=c > contrast_thresh and float(patch.mean()) > 0.55))
+        hints.append(
+            WatermarkHint(corner=name, contrast=c, suspicious=c > contrast_thresh and float(patch.mean()) > 0.55)
+        )
     return hints

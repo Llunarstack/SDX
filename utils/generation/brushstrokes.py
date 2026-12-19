@@ -58,7 +58,10 @@ def demo_sketch(width: int = 256, height: int = 256) -> StrokeSequence:
     seq = StrokeSequence(width=width, height=height, stage="sketch")
     cx, cy = width / 2, height / 2
     seq.strokes.append(
-        Stroke(points=[[cx - 40, cy - 60], [cx + 40, cy - 60], [cx + 40, cy + 40], [cx - 40, cy + 40], [cx - 40, cy - 60]], width=2)
+        Stroke(
+            points=[[cx - 40, cy - 60], [cx + 40, cy - 60], [cx + 40, cy + 40], [cx - 40, cy + 40], [cx - 40, cy - 60]],
+            width=2,
+        )
     )
     seq.strokes.append(Stroke(points=[[cx - 20, cy - 20], [cx + 20, cy - 10]], width=2, color=[20, 20, 20, 255]))
     return seq

@@ -69,7 +69,9 @@ class AudioDiT(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.unpack = nn.Linear(dim, self.out_channels * patch_f * patch_t)
 
-    def _cond_vector(self, cond: dict[str, Any] | None, batch: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    def _cond_vector(
+        self, cond: dict[str, Any] | None, batch: int, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
         """Map optional ``cond['emb']`` (B,D) or ``cond['token_ids']`` into a DiT bias."""
         if cond is None:
             return torch.zeros(batch, self.dim, device=device, dtype=dtype)

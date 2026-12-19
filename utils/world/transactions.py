@@ -64,17 +64,27 @@ class GenerationTransaction:
         self.snapshot = deepcopy(snapshot)
         self.rollback = {"snapshot": deepcopy(snapshot)}
 
-    def verify(self, *, ok: bool, details: dict[str, Any] | None = None, candidate: dict[str, Any] | None = None) -> None:
+    def verify(
+        self, *, ok: bool, details: dict[str, Any] | None = None, candidate: dict[str, Any] | None = None
+    ) -> None:
         if self.snapshot is None or self.status not in {"open", "failed", "verified"}:
             raise TransactionError(f"cannot verify from status={self.status}")
-        changed = [key for key in self.protected
-                   if candidate is None or key not in candidate or candidate[key] != self.snapshot[key]]
+        changed = [
+            key
+            for key in self.protected
+            if candidate is None or key not in candidate or candidate[key] != self.snapshot[key]
+        ]
         ok = ok is True and not changed
         self.verification = {**(details or {}), "changed_protected": changed, "ok": ok}
         self.status = "verified" if ok else "failed"
 
     def commit(self) -> None:
-        if self.status != "verified" or self.snapshot is None or not self.verification or self.verification.get("ok") is not True:
+        if (
+            self.status != "verified"
+            or self.snapshot is None
+            or not self.verification
+            or self.verification.get("ok") is not True
+        ):
             raise TransactionError("commit requires status=verified")
         self.status = "committed"
 

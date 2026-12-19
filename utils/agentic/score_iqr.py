@@ -10,6 +10,7 @@ def score_iqr(scores: Sequence[float]) -> float:
     n = len(vals)
     if n < 2:
         return 0.0
+
     # simple percentile via linear index
     def pct(p: float) -> float:
         idx = (n - 1) * p / 100.0

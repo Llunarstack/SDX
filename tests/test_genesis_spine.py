@@ -241,7 +241,5 @@ def test_genesis_cli_typography(tmp_path: Path):
     img = tmp_path / "in.png"
     Image.new("RGB", (80, 40), (0, 0, 0)).save(img)
     out = tmp_path / "out.png"
-    rc = genesis_cli.main(
-        ["typography", "--image", str(img), "--out", str(out), "--text-layer", "OK@2,2,16"]
-    )
+    rc = genesis_cli.main(["typography", "--image", str(img), "--out", str(out), "--text-layer", "OK@2,2,16"])
     assert rc == 0 and out.is_file()

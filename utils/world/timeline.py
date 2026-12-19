@@ -43,8 +43,14 @@ class Event:
             raise ValueError("negative offset or duplicate predecessor")
 
     def to_dict(self) -> dict[str, Any]:
-        return dict(id=self.id, kind=self.kind, offset=str(self.offset), after=list(self.after),
-                    object_id=self.object_id, payload=dict(self.payload))
+        return dict(
+            id=self.id,
+            kind=self.kind,
+            offset=str(self.offset),
+            after=list(self.after),
+            object_id=self.object_id,
+            payload=dict(self.payload),
+        )
 
 
 @dataclass(frozen=True)
@@ -88,8 +94,12 @@ class Timeline:
         return replace(self, events=events)
 
     def to_dict(self) -> dict[str, Any]:
-        return dict(schema=SCHEMA_TIMELINE, fps=str(self.fps), sample_rate=self.sample_rate,
-                    events=[e.to_dict() for e in self.events])
+        return dict(
+            schema=SCHEMA_TIMELINE,
+            fps=str(self.fps),
+            sample_rate=self.sample_rate,
+            events=[e.to_dict() for e in self.events],
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Timeline:
@@ -97,6 +107,15 @@ class Timeline:
             raise ValueError("unsupported timeline schema")
         if not isinstance(data.get("events"), list):
             raise ValueError("expected timeline events")
-        events = tuple(Event(row["id"], row["kind"], row.get("offset", 0), row.get("after", []),
-                           row.get("object_id"), row.get("payload", {})) for row in data["events"])
+        events = tuple(
+            Event(
+                row["id"],
+                row["kind"],
+                row.get("offset", 0),
+                row.get("after", []),
+                row.get("object_id"),
+                row.get("payload", {}),
+            )
+            for row in data["events"]
+        )
         return cls(events, data["fps"], data["sample_rate"])
