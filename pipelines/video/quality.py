@@ -962,6 +962,96 @@ def repair_sequence_drift(
 
 
 # ==================================================================================================
+# generation_metrics: Array metrics for generated clips (decoded RGB or latents), lower = cleaner.
+#
+# The scores above read frame files and fold several cues into 0..1 gates. These take a clip array ``(T, H, W)`` or
+# ``(T, H, W, C)`` in any value range (pass latents ``(C, T, H, W)`` as ``z.permute(1, 2, 3, 0)``), measure one
+# artifact each, and are normalized by the clip's own dynamic range, so numbers compare across checkpoints and
+# training options. Each has a test where a synthetic bad clip scores worse than a clean one.
+# ==================================================================================================
+
+
+def _clip_array(frames: Any) -> np.ndarray:
+    """``(T, H, W, C)`` float32 from an array or tensor shaped ``(T, H, W)`` or ``(T, H, W, C)``."""
+    if hasattr(frames, "detach"):
+        frames = frames.detach().float().cpu().numpy()
+    x = np.asarray(frames, dtype=np.float32)
+    if x.ndim == 3:
+        x = x[..., None]
+    if x.ndim != 4:
+        raise ValueError(f"expected a clip shaped (T, H, W) or (T, H, W, C), got {x.shape}")
+    return x
+
+
+def _dynamic_range(x: np.ndarray) -> float:
+    return float(x.max() - x.min()) + 1e-8
+
+
+def temporal_flicker(frames: Any, *, flat_tol: float = 0.05) -> float:
+    """Flicker in regions that should be static: mean ``|x_t - (x_{t-1} + x_{t+1}) / 2|`` over flat pixels.
+
+    The residual is zero for static content and for constant-velocity change, so it isolates frame-to-frame
+    jitter. Flat pixels (spatial gradient below ``flat_tol`` of the range in every frame: sky, walls, plain
+    backgrounds) carry no texture to move, so real motion there is near zero and what remains is the brightness
+    pulsing typical of generated video; moving objects and their edges are excluded. Returns a fraction of the
+    clip's dynamic range (0 = no flicker); 0.0 when the clip has fewer than 3 frames or no flat pixels.
+    """
+    x = _clip_array(frames)
+    if x.shape[0] < 3:
+        return 0.0
+    rng = _dynamic_range(x)
+    luma = x.mean(axis=-1)
+    grad = np.zeros_like(luma)
+    grad[:, :, :-1] = np.abs(np.diff(luma, axis=2))
+    grad[:, :-1, :] = np.maximum(grad[:, :-1, :], np.abs(np.diff(luma, axis=1)))
+    grad[:, :, 1:] = np.maximum(grad[:, :, 1:], grad[:, :, :-1])  # a pixel next to an edge is not flat either
+    grad[:, 1:, :] = np.maximum(grad[:, 1:, :], grad[:, :-1, :])
+    flat = (grad < flat_tol * rng).all(axis=0)
+    if not flat.any():
+        return 0.0
+    residual = np.abs(x[1:-1] - 0.5 * (x[:-2] + x[2:])).mean(axis=-1)  # (T-2, H, W)
+    return float(residual[:, flat].mean() / rng)
+
+
+def i2v_drift(frames: Any, anchor: Any | None = None) -> np.ndarray:
+    """Per-frame drift ``(T,)`` from the I2V anchor (default: frame 0) in identity and colour; 0 = unchanged.
+
+    ``drift_k = 0.5 * structure + 0.5 * colour``: structure is ``1 - corr`` of mean-centered luma
+    (``_structure_distance_centered``, 0..1), so a subject that moves or reshapes raises it; colour is the largest
+    per-channel mean shift as a fraction of the clip range (clamped to 1), so a palette that creeps away raises it.
+    The curve's tail is the I2V failure to watch: a good clip stays flat after the first frames.
+    """
+    x = _clip_array(frames)
+    ref = x[0] if anchor is None else _clip_array(anchor[None])[0]  # anchor: one frame (H, W[, C])
+    rng = _dynamic_range(np.concatenate([x, ref[None]]))
+    ref_luma, ref_mean = _centered_luma(ref), ref.reshape(-1, ref.shape[-1]).mean(axis=0)
+    out = np.empty(x.shape[0], dtype=np.float32)
+    for k, frame in enumerate(x):
+        structure = _structure_distance_centered(_centered_luma(frame), ref_luma)
+        colour = min(1.0, float(np.abs(frame.reshape(-1, frame.shape[-1]).mean(axis=0) - ref_mean).max()) / rng)
+        out[k] = 0.5 * structure + 0.5 * colour
+    return out
+
+
+def temporal_seam_ratio(frames: Any, chunk: int) -> float:
+    """How much bigger the frame-to-frame change is across chunk boundaries than inside chunks (1 = seamless).
+
+    For clips generated in chunks of ``chunk`` frames (long or autoregressive video), the step from frame
+    ``k * chunk - 1`` to ``k * chunk`` is a boundary. Returns ``mean boundary step / median interior step``; a clip
+    with no boundary or no interior step returns 1.0.
+    """
+    if int(chunk) < 1:
+        raise ValueError(f"chunk must be >= 1 frame, got {chunk}")
+    x = _clip_array(frames)
+    steps = np.abs(np.diff(x, axis=0)).mean(axis=(1, 2, 3))  # step t: frame t -> t + 1
+    is_boundary = np.zeros(len(steps), dtype=bool)
+    is_boundary[int(chunk) - 1 :: int(chunk)] = True
+    if not is_boundary.any() or is_boundary.all():
+        return 1.0
+    return float(steps[is_boundary].mean() / (np.median(steps[~is_boundary]) + 1e-8 * _dynamic_range(x)))
+
+
+# ==================================================================================================
 # identity_lock: Lock identity regions across frames (face/body from anchor).
 # ==================================================================================================
 

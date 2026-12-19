@@ -32,6 +32,19 @@ from pipelines.video.video_io import save_frame_rgb
 # ==================================================================================================
 
 
+def _build_video_dit(model_name: str, context_dim: int, permanent: bool, **arch: Any) -> torch.nn.Module:
+    """A preset from ``VideoDiT_models`` / ``PermanentVideoDiT_models``; ``permanent`` picks the permanent twin of
+    a plain name. An unknown name raises instead of guessing a shape."""
+    from models.video_dit import PermanentVideoDiT_models, VideoDiT_models
+
+    if permanent and model_name in VideoDiT_models:
+        model_name = "Permanent" + model_name
+    factory = VideoDiT_models.get(model_name) or PermanentVideoDiT_models.get(model_name)
+    if factory is None:
+        raise ValueError(f"Unknown VideoDiT model: {model_name}")
+    return factory(context_dim=context_dim, **arch)
+
+
 def load_video_dit(
     ckpt: str | Path | None = None,
     *,
@@ -39,46 +52,50 @@ def load_video_dit(
     context_dim: int | None = None,
     device: str | torch.device = "cpu",
     permanent: bool = False,
+    **arch: Any,
 ) -> torch.nn.Module:
-    """Load complete weights or initialize for training/smoke when no path is given.
+    """VideoDiT in eval mode, from a checkpoint or freshly initialized (defaults: VideoDiT-S/2, context 768).
 
-    Explicit arguments override trainer metadata. Legacy defaults are VideoDiT-S/2 and 768.
+    A ``trainers video`` checkpoint defines the model: its recorded ``model_name``, ``context_dim`` and ``arch``
+    options win over the arguments (its weights fit nothing else), its EMA weights load (they sample better than
+    the live ones), and a checkpoint from another architecture version raises instead of half-loading. A raw state
+    dict, or one wrapped in ``state_dict``, loads into the model the arguments describe. Loading is strict and a
+    missing file raises: a wrong path must not quietly sample from random weights. ``arch`` (e.g.
+    ``temporal_rope=True``) goes to the constructor.
     """
-    from models.video_dit import PermanentVideoDiT_models, VideoDiT_models
-
+    model_name = model_name or "VideoDiT-S/2"
+    context_dim = 768 if context_dim is None else int(context_dim)
     state = None
     if ckpt:
         path = Path(ckpt)
         if not path.is_file():
             raise FileNotFoundError(f"VideoDiT checkpoint not found: {path}")
-        state = torch.load(path, map_location="cpu", weights_only=True)
-        if not isinstance(state, dict):
-            raise TypeError(f"Expected VideoDiT checkpoint dictionary: {path}")
-        if model_name is None:
-            model_name = state.get("model_name")
-        if context_dim is None:
-            context_dim = state.get("context_dim")
-        # Accept a raw state dict, a state_dict wrapper or a trainer checkpoint.
-        state = state.get("state_dict", state)
-        if isinstance(state, dict):
-            state = state.get("ema", state.get("model", state))
-        if not isinstance(state, dict):
-            raise TypeError(f"Expected VideoDiT state dictionary: {path}")
+        raw = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(raw, dict):
+            raise TypeError(f"Expected a VideoDiT checkpoint dictionary: {path}")
+        if "model" in raw or "ema" in raw:
+            from models.video_dit import check_arch
 
-    model_name = model_name or "VideoDiT-S/2"
-    if permanent and model_name in VideoDiT_models:
-        model_name = "Permanent" + model_name
-    factory = VideoDiT_models.get(model_name) or PermanentVideoDiT_models.get(model_name)
-    if factory is None:
-        raise ValueError(f"Unknown VideoDiT model: {model_name}")
-    model = factory(context_dim=768 if context_dim is None else context_dim)
+            arch = {**check_arch(raw, str(path)), **arch}
+            model_name = str(raw.get("model_name") or model_name)
+            context_dim = int(raw.get("context_dim", context_dim))
+            permanent = False  # the recorded name already says which family it is
+            state = raw["ema"] if "ema" in raw else raw["model"]
+        else:
+            state = raw.get("state_dict", raw)
+    model = _build_video_dit(model_name, context_dim, permanent, **arch)
     if state is not None:
         model.load_state_dict(state, strict=True)
     return model.to(device).eval()
 
 
 def video_timestep_grid(steps: int, *, shift: float = 1.0, num_timesteps: int = 1000) -> list[int]:
-    """Descending training indices. Skip repeated indices after rounding fine grids."""
+    """Strictly decreasing integer timestep indices from pure noise (``num_timesteps - 1``) to clean (0).
+
+    The trainer snaps flow time ``s`` to this integer grid, so the sampler uses it too: the step size and the
+    timestep the model is told then agree exactly. ``shift > 1`` (SD3 time shift) spends more of the steps at high
+    noise, where video layout and motion are decided; use the trainer's ``--shift``.
+    """
     if steps < 1 or num_timesteps < 2 or not np.isfinite(shift) or shift <= 0:
         raise ValueError("Expected steps >= 1, num_timesteps >= 2 and positive finite shift")
     grid = build_flow_s_grid("linear", steps, shift=shift)
@@ -100,12 +117,24 @@ def sample_video_latents(
     device: str | torch.device = "cpu",
     num_timesteps: int = 1000,
     shift: float = 3.0,
+    guidance_scale: float = 1.0,
+    guidance_interval: tuple[float, float] = (0.0, 1.0),
+    heun: bool = False,
 ) -> torch.Tensor:
-    """
-    Euler flow-matching denoise of ``(1, C, T, H, W)`` latents.
+    """Flow-matching denoise of ``(1, C, T, H, W)`` latents (no VAE decode).
 
-    The trainer predicts noise minus clean at s = t / (num_timesteps - 1).
-    Integrate from noise (s=1) to clean (s=0), keeping a supplied frame zero fixed.
+    Matches ``flow_matching_per_sample_losses``: ``x_s = (1 - s) x0 + s eps`` with ``s = t_idx / (num_timesteps - 1)``,
+    so sampling starts at pure noise (s=1), steps down to s=0 along ``v = eps - x0`` on :func:`video_timestep_grid`,
+    and feeds the model the integer timestep index it saw in training.
+
+    * ``guidance_scale > 1``: classifier-free guidance against a zero context, the trainer's unconditional input
+      (``--cond-dropout``); conditional and unconditional rows share one batched forward. It applies only while
+      ``s`` lies in ``guidance_interval`` (Kynkaanniemi et al. 2024: guiding the noisiest and cleanest steps adds
+      saturation and little adherence).
+    * ``heun``: second-order Heun correction on every step but the last (to s=0), about 2x the model calls per
+      step for a much smaller discretization error, so fewer steps reach the same quality.
+    * ``first_frame_latent``: I2V. The model sees it as a clean frame 0 (as in ``--i2v-prob`` training), and the
+      sample's frame 0 is re-locked to it after every step, so the output starts exactly on the given image.
     """
     grid = video_timestep_grid(steps, shift=shift, num_timesteps=num_timesteps)
     if min(frames, height, width) < 1:
@@ -134,12 +163,28 @@ def sample_video_latents(
                 first_frame_latent = first_frame_latent[:, :c]
         x[:, :, 0] = first_frame_latent
 
-    kwargs: dict[str, Any] = {"context": context, "first_frame_latent": first_frame_latent}
+    kwargs: dict[str, Any] = {"first_frame_latent": first_frame_latent}
     if hasattr(model, "id_bank") and identity is not None:
         kwargs["identity"] = identity.to(device)
-    for t0, t1 in zip(grid[:-1], grid[1:], strict=True):
-        v = model(x, torch.tensor([t0], dtype=torch.long, device=device), **kwargs)
-        x = x + ((t1 - t0) / (num_timesteps - 1)) * v
+    denom = max(int(num_timesteps) - 1, 1)
+    lo, hi = (float(v) for v in guidance_interval)
+    use_cfg = context is not None and float(guidance_scale) != 1.0
+
+    def velocity(x_s: torch.Tensor, t_idx: int) -> torch.Tensor:
+        if use_cfg and lo <= t_idx / denom <= hi:
+            t = torch.full((2,), t_idx, device=device, dtype=torch.long)
+            both = model(torch.cat([x_s, x_s]), t, context=torch.cat([context, torch.zeros_like(context)]), **kwargs)
+            cond, uncond = both.float().chunk(2)
+            return uncond + float(guidance_scale) * (cond - uncond)
+        return model(x_s, torch.full((1,), t_idx, device=device, dtype=torch.long), context=context, **kwargs).float()
+
+    for i0, i1 in zip(grid[:-1], grid[1:], strict=True):
+        ds = (i1 - i0) / denom
+        v0 = velocity(x, i0)
+        x_next = x + ds * v0
+        if heun and i1 > 0:
+            x_next = x + ds * 0.5 * (v0 + velocity(x_next, i1))
+        x = x_next
         if first_frame_latent is not None:
             x[:, :, 0] = first_frame_latent
     return x
