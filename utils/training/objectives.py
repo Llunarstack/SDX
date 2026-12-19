@@ -1,4 +1,5 @@
-"""Per-step training schedules and objectives: block-AR and timestep curricula, OT noise pairing, part-aware captions and grounding losses."""
+"""Per-step training schedules and objectives: block-AR and timestep curricula, OT noise pairing, part-aware captions,
+grounding losses, and the dispersive representation loss (``dispersive_loss`` + ``DispersiveCapture`` hook)."""
 
 from __future__ import annotations
 
@@ -676,3 +677,51 @@ def token_coverage_loss_from_attn(
         sample_valid=sample_valid,
         token_weights=token_weights,
     )
+
+
+def dispersive_loss(z: torch.Tensor, tau: float = 0.5) -> torch.Tensor:
+    """Dispersive loss (Wang & He 2025, InfoNCE-L2): ``log mean_{i,j} exp(-||z_i - z_j||^2 / (D * tau))``.
+
+    Repulsion-only InfoNCE over the batch: no positive pairs and no external encoder, so it is the encoder-free
+    cousin of REPA. ``z`` is ``(B, ...)`` and is flattened per row; dividing by the feature size ``D`` keeps ``tau``
+    independent of model width. A collapsed batch scores 0 (the maximum) with zero gradient; spreading the rows
+    lowers it. The diagonal is included, as in the paper's reference code.
+    """
+    z = z.float().flatten(1)
+    b = z.shape[0]
+    if b < 2:
+        return z.new_zeros(())
+    neg = -F.pdist(z).pow(2) / (z.shape[1] * float(tau))
+    return torch.logsumexp(torch.cat([neg, neg, neg.new_zeros(b)]), dim=0) - 2.0 * math.log(b)
+
+
+class DispersiveCapture:
+    """Forward hook on one DiT block that keeps its mean-pooled patch tokens for :func:`dispersive_loss`.
+
+    ``block_index < 0`` picks ``depth // 4``. Read with :meth:`pop` right after the main forward: any later forward
+    (bridge aux, attention capture, eval) overwrites it. Register after any ``deepcopy`` of the model (EMA), since
+    deepcopy would copy the hook too.
+    """
+
+    def __init__(self, model: torch.nn.Module, block_index: int = -1) -> None:
+        blocks = getattr(model, "blocks", None)
+        if blocks is None:
+            raise ValueError(f"dispersive loss needs a model with .blocks, got {type(model).__name__}")
+        i = len(blocks) // 4 if block_index < 0 else int(block_index)
+        if not 0 <= i < len(blocks):
+            raise ValueError(f"dispersive_block {i} out of range for {len(blocks)} blocks")
+        self.block_index = i
+        self.pooled: torch.Tensor | None = None
+        self.handle = blocks[i].register_forward_hook(self._hook, with_kwargs=True)
+
+    def _hook(self, module, args, kwargs, output) -> None:
+        x = output[0] if isinstance(output, tuple) else output
+        n = int(kwargs.get("num_patch_tokens") or x.shape[1])  # patch tokens come first; registers/text follow
+        self.pooled = x[:, :n].mean(dim=1)
+
+    def pop(self) -> torch.Tensor | None:
+        z, self.pooled = self.pooled, None
+        return z
+
+    def remove(self) -> None:
+        self.handle.remove()

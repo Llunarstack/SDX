@@ -107,6 +107,11 @@ class TrainConfig:
     #   DINOv3-L/16 → 1024, DINOv3-B/16 / DINOv2-base / CLIP-L → 768.
     repa_out_dim: int = 1024
     repa_projector_hidden_dim: int = 0  # 0 = linear projection head
+    # Dispersive loss (Wang & He 2025): encoder-free batch repulsion on one block's pooled hidden states.
+    # Works alone or with REPA. See utils/training/objectives.py dispersive_loss.
+    dispersive_weight: float = 0.0  # 0 = off; start small (0.1–0.5) and watch it saturate at -ln(batch)
+    dispersive_tau: float = 0.5
+    dispersive_block: int = -1  # block index; -1 = depth // 4
 
     # Hybrid SSM token mixer
     # Replace every Nth self-attention block with a lightweight SSM-like mixer.
@@ -192,6 +197,8 @@ class TrainConfig:
     # SD3 resolution shift of the flow time at the native grid (image_size // 8); other buckets scale it by
     # sqrt(tokens / native tokens). Saved with the checkpoint so sampling uses the same value.
     flow_shift: float = 1.0
+    # Contrastive flow matching (ΔFM, Stoica et al. 2025): 0 = off; paper uses ~0.05. Flow mode only.
+    contrastive_fm_weight: float = 0.0
     # VP bridge auxiliary regulariser (shuffle-pair latent mix).
     bridge_aux_weight: float = 0.0  # 0 = off; try 0.02–0.15
     bridge_aux_lambda: float = 0.2  # mix x0 = (1-λ)x + λ·shuffle(x); in (0, 1]

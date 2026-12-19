@@ -81,7 +81,14 @@ def _flow_matching_loss(cfg, model, latents, noise, t, model_kwargs, sample_weig
     """Rectified-flow loss with the configured timestep distribution, resolution shift and optional spectral loss."""
     t_flow = shift_timestep_indices(t, num_timesteps, flow_shift_for_latents(cfg, latents))
     per = flow_matching_per_sample_losses(
-        model, latents, noise, num_timesteps, model_kwargs, t_idx=t_flow, spectral_kwargs=flow_spectral_kwargs(cfg)
+        model,
+        latents,
+        noise,
+        num_timesteps,
+        model_kwargs,
+        t_idx=t_flow,
+        spectral_kwargs=flow_spectral_kwargs(cfg),
+        contrastive_weight=float(getattr(cfg, "contrastive_fm_weight", 0.0)),
     )
     if sample_weights is None:
         return per.mean()

@@ -690,6 +690,26 @@ def test_bench_ablate_summary_deltas_winrate_slowdown():
     md = _ablation_markdown(s, "baseline", {"gpu": "cpu"})
     assert "| hires | 3 |" in md and "2.00x" in md and "-0.200" in md
 
+    rows[3]["artifact_grid_z"], rows[4]["artifact_grid_z"] = 2.0, 4.0
+    arts = _summarize_ablation(rows, "baseline")["hires"]["artifacts"]
+    assert arts["artifact_grid_z"] == 3.0 and arts["artifact_flat_noise"] is None
+    assert "| hires | 3 | - | - | - |" in _ablation_markdown(_summarize_ablation(rows, "baseline"), "baseline", {})
+
+
+def test_bench_score_image_reports_raw_artifact_metrics(tmp_path: Path):
+    import numpy as np
+    from PIL import Image
+    from scripts.tools.bench import PromptCase, _score_image
+
+    img = np.full((128, 128, 3), 120, np.uint8)
+    img[::16] = 255  # bright seams every 16 px: grid and clipping
+    Image.fromarray(img).save(tmp_path / "x.png")
+    met = _score_image(
+        PromptCase(name="x", prompt="a wall"), tmp_path / "x.png", include_clip=False, clip_model="", device="cpu"
+    )
+    assert met["artifact_grid_z"] > 30 and abs(met["artifact_clipped_frac"] - 8 / 128) < 1e-9
+    assert {"artifact_chroma_p99", "composite"} <= set(met)
+
 
 def test_bench_ablate_runs_scores_and_resumes(tmp_path: Path, monkeypatch):
     from scripts.tools import bench

@@ -1433,7 +1433,8 @@ def build_sample_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compile-inference",
         action="store_true",
-        help="torch.compile DiT after load for faster sampling (warm-up compile; same numerics)",
+        help="torch.compile the DiT (mode=reduce-overhead, CUDA graphs) after load; the first image pays the compile. "
+        "Biggest win on small DiTs, where kernel launches dominate. Results match eager to float rounding.",
     )
     parser.add_argument(
         "--grid", action="store_true", help="When --num > 1, also save a single N-up grid image (e.g. 2x2 for 4)"

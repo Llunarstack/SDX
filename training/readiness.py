@@ -321,6 +321,8 @@ def build_rig(cfg, work: Path, *, real_model: bool, n_samples: int, device: str 
     if float(getattr(tcfg, "repa_weight", 0.0)) > 0:
         notes.append("REPA loss not exercised (needs its pretrained encoder)")
         tcfg.repa_weight = 0.0
+    if float(getattr(tcfg, "dispersive_weight", 0.0)) > 0:
+        notes.append("dispersive loss not exercised (train.py block hook; unit-tested in tests/test_regularizers.py)")
     if not real_model:
         with torch.device("meta"):
             ref = DiT_models_text[cfg.model_name](**get_dit_build_kwargs(cfg, class_dropout_prob=0.0))

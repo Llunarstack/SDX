@@ -330,6 +330,16 @@ def build_train_arg_parser() -> argparse.ArgumentParser:
         "--repa-projector-hidden-dim", type=int, default=0, help="REPA projector hidden dim (0=linear head)"
     )
     parser.add_argument(
+        "--dispersive-weight",
+        type=float,
+        default=0.0,
+        help="Dispersive loss weight (0=off; ~0.25-0.5): batch repulsion on one block's pooled hidden states",
+    )
+    parser.add_argument("--dispersive-tau", type=float, default=0.5, help="Dispersive loss temperature")
+    parser.add_argument(
+        "--dispersive-block", type=int, default=-1, help="Block index for the dispersive loss (-1 = depth // 4)"
+    )
+    parser.add_argument(
         "--ssm-every-n",
         type=int,
         default=0,
@@ -536,6 +546,12 @@ def build_train_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.2,
         help="Endpoint mix lambda for --bridge-aux-weight (0-1].",
+    )
+    parser.add_argument(
+        "--contrastive-fm-weight",
+        type=float,
+        default=0.0,
+        help="Contrastive flow matching (dFM) weight (0=off; paper ~0.05). Needs --flow-matching-training.",
     )
     parser.add_argument(
         "--timestep-sample-mode",
@@ -1064,6 +1080,9 @@ def build_train_config_from_args(args) -> TrainConfig:
         repa_encoder_model=args.repa_encoder_model,
         repa_out_dim=args.repa_out_dim,
         repa_projector_hidden_dim=args.repa_projector_hidden_dim,
+        dispersive_weight=float(getattr(args, "dispersive_weight", 0.0)),
+        dispersive_tau=float(getattr(args, "dispersive_tau", 0.5)),
+        dispersive_block=int(getattr(args, "dispersive_block", -1)),
         ssm_every_n=args.ssm_every_n,
         ssm_kernel_size=args.ssm_kernel_size,
         num_register_tokens=args.num_register_tokens,
@@ -1094,6 +1113,7 @@ def build_train_config_from_args(args) -> TrainConfig:
         flow_shift=float(getattr(args, "flow_shift", 1.0)),
         bridge_aux_weight=float(getattr(args, "bridge_aux_weight", 0.0)),
         bridge_aux_lambda=float(getattr(args, "bridge_aux_lambda", 0.2)),
+        contrastive_fm_weight=float(getattr(args, "contrastive_fm_weight", 0.0)),
         timestep_sample_mode=getattr(args, "timestep_sample_mode", "uniform"),
         timestep_logit_mean=getattr(args, "timestep_logit_mean", 0.0),
         timestep_logit_std=getattr(args, "timestep_logit_std", 1.0),

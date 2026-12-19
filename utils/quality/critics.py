@@ -1,4 +1,7 @@
-"""Image critics: AI-look tells, art direction, human-likeness, scene physics, hands, counts, contact shadows, seed variation, and training-manifest curation filters."""
+"""Image critics: AI-look tells, art direction, human-likeness, scene physics, hands, counts, contact shadows, seed variation, and training-manifest curation filters.
+
+``artifact_metrics`` exposes the raw, unsaturated statistics behind the grid / saturation / noise critics for A/B runs.
+"""
 
 from __future__ import annotations
 
@@ -50,7 +53,20 @@ def noise_residual(gray: np.ndarray) -> np.ndarray:
 
 
 def score_decoder_grid(rgb: np.ndarray, period: int = GRID_PERIOD) -> float | None:
-    """Decoder-grid periodicity (VAE upsampling, DiT patches) in the noise residual.
+    """Naturalness in [0, 1] of the decoder-grid statistic :func:`decoder_grid_z` (1 = no grid).
+
+    z <= 6 scores 1 and z >= 30 scores 0 (log-linear between): synthetic 1/f^2 and white fields stay below
+    z ~2 and step-edge scenes below ~5. A +-2 level 16-px fingerprint on a 256-px 1/f^2 field gives z ~22;
+    nearest-neighbour x8 upsampling gives z ~900.
+    """
+    z = decoder_grid_z(rgb, period)
+    if z is None:
+        return None
+    return 1.0 - ramp(float(np.log(max(z, 1e-6))), float(np.log(6.0)), float(np.log(30.0)))
+
+
+def decoder_grid_z(rgb: np.ndarray, period: int = GRID_PERIOD) -> float | None:
+    """Decoder-grid periodicity (VAE upsampling, DiT patches) in the noise residual, as a z-score.
 
     The median-filter residual (Corvi et al., ICASSP 2023) is folded onto one ``period`` x
     ``period`` tile by averaging over all tiles - the one-image analogue of averaging residuals
@@ -61,11 +77,8 @@ def score_decoder_grid(rgb: np.ndarray, period: int = GRID_PERIOD) -> float | No
     folds of the even and odd tile columns (resp. rows) are cross-correlated, as in PRNU
     fingerprint matching (Lukas, Fridrich & Goljan, 2006), and the weaker split counts.
     Both the signed residual (fingerprints, checkerboards) and its magnitude (block edges, the
-    Wu & Yuen 1997 blockiness cue) are tested; the result is a z-score under the no-grid null.
-
-    Thresholds: synthetic 1/f^2 and white fields stay below z ~2 and step-edge scenes below ~5,
-    so z <= 6 scores 1 and z >= 30 scores 0 (log-linear between). A +-2 level 16-px fingerprint
-    on a 256-px 1/f^2 field gives z ~22; nearest-neighbour x8 upsampling gives z ~900.
+    Wu & Yuen 1997 blockiness cue) are tested; the result is a z-score under the no-grid null
+    (~0-2 for grid-free content, unbounded above, so it stays comparable between two runs).
     """
     gray = _gray(rgb)
     if gray is None or min(gray.shape) < 4 * period:
@@ -87,26 +100,17 @@ def score_decoder_grid(rgb: np.ndarray, period: int = GRID_PERIOD) -> float | No
             b = tiles[tuple(odd)].mean(axis=(0, 2))
             z_split.append(float(((a - a.mean()) * (b - b.mean())).sum()) / noise)
         worst = max(worst, min(z_split))
-    return 1.0 - ramp(float(np.log(max(worst, 1e-6))), float(np.log(6.0)), float(np.log(30.0)))
+    return worst
 
 
 _IMMERKAER = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], dtype=np.float32)
 
 
-def score_noise_floor(rgb: np.ndarray, block: int = 16) -> float | None:
-    """Presence and signal-dependence of a capture noise floor.
+def _flat_block_noise(rgb: np.ndarray, block: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Per-block ``(noise sigma, mean level, is-flat)`` over ``block`` x ``block`` tiles, or None if too small.
 
-    Per-block noise sigma by Immerkaer's fast estimator (CVIU 1996) on the most homogeneous
-    quarter of 16x16 blocks, binned by brightness; the per-bin median is the noise level
-    function (NLF, Liu et al., CVPR 2006). Two checks:
-
-    * floor: median NLF sigma in 8-bit units. 8-bit quantisation alone gives ~0.3, so < 0.5
-      means "smoother than any capture" (0) and >= 1.5 is a normal capture floor (1).
-    * shape: real sensors are Poisson-Gaussian (Foi et al., TIP 2008); through the sRGB curve
-      read noise lifts the shadows, so sigma falls with brightness, while i.i.d. added grain is
-      flat. Coefficient of variation of the NLF across >= 3 bins: <= 0.04 flat (0), >= 0.12
-      signal-dependent (1). A simulated Poisson-Gaussian capture of a ramp gives 0.14-0.26,
-      constant sigma-2 grain 0.015.
+    Sigma is Immerkaer's fast estimator (CVIU 1996) in 8-bit units. "Flat" is the least-textured quarter (std of
+    a sigma-2 blur) of the blocks whose mean is off the clip rails (16-240), where any sigma is noise, not content.
     """
     gray = _gray(rgb)
     if gray is None or min(gray.shape) < 4 * block:
@@ -127,6 +131,28 @@ def score_noise_floor(rgb: np.ndarray, block: int = 16) -> float | None:
     if int(usable.sum()) < 8:
         return None
     flat = usable & (texture <= np.percentile(texture[usable], 25))
+    return sigma, mean, flat
+
+
+def score_noise_floor(rgb: np.ndarray, block: int = 16) -> float | None:
+    """Presence and signal-dependence of a capture noise floor.
+
+    Per-block noise sigma by Immerkaer's fast estimator (CVIU 1996) on the most homogeneous
+    quarter of 16x16 blocks, binned by brightness; the per-bin median is the noise level
+    function (NLF, Liu et al., CVPR 2006). Two checks:
+
+    * floor: median NLF sigma in 8-bit units. 8-bit quantisation alone gives ~0.3, so < 0.5
+      means "smoother than any capture" (0) and >= 1.5 is a normal capture floor (1).
+    * shape: real sensors are Poisson-Gaussian (Foi et al., TIP 2008); through the sRGB curve
+      read noise lifts the shadows, so sigma falls with brightness, while i.i.d. added grain is
+      flat. Coefficient of variation of the NLF across >= 3 bins: <= 0.04 flat (0), >= 0.12
+      signal-dependent (1). A simulated Poisson-Gaussian capture of a ramp gives 0.14-0.26,
+      constant sigma-2 grain 0.015.
+    """
+    blocks = _flat_block_noise(rgb, block)
+    if blocks is None:
+        return None
+    sigma, mean, flat = blocks
     edges = np.linspace(16.0, 240.0, 7)
     nlf = []
     for lo, hi in zip(edges[:-1], edges[1:], strict=True):
@@ -211,13 +237,50 @@ def score_oversaturation(rgb: np.ndarray, vivid_ok: bool = False) -> float | Non
     rg = x[..., 0] - x[..., 1]
     yb = 0.5 * (x[..., 0] + x[..., 1]) - x[..., 2]
     m = float(np.hypot(rg.std(), yb.std()) + 0.3 * np.hypot(rg.mean(), yb.mean()))
-    from utils.quality.finishing import srgb_to_lab
-
-    step = max(1, max(arr.shape[:2]) // 256)
-    lab = srgb_to_lab(x[::step, ::step] / 255.0)
-    c99 = float(np.percentile(np.hypot(lab[..., 1], lab[..., 2]), 99))
+    c99 = _chroma_p99(x)
     shift = 25.0 if vivid_ok else 0.0
     return 1.0 - max(ramp(m, 75.0 + shift, 115.0 + shift), ramp(c99, 80.0 + shift, 115.0 + shift))
+
+
+def _chroma_p99(rgb_f32: np.ndarray) -> float:
+    """99th-percentile CIELAB chroma C*ab of an 8-bit-range float RGB image (subsampled to ~256 px)."""
+    from utils.quality.finishing import srgb_to_lab
+
+    step = max(1, max(rgb_f32.shape[:2]) // 256)
+    lab = srgb_to_lab(rgb_f32[::step, ::step] / 255.0)
+    return float(np.percentile(np.hypot(lab[..., 1], lab[..., 2]), 99))
+
+
+def artifact_metrics(rgb: np.ndarray, period: int = GRID_PERIOD) -> dict[str, float]:
+    """Raw, unsaturated artifact numbers for A/B comparisons; lower is better for every key.
+
+    The ``score_*`` critics squash their statistics into [0, 1] ramps, which is right for pooling but hides a
+    change once an image is past a ramp end. These are the underlying statistics, so two runs stay comparable:
+
+    * ``grid_z``: :func:`decoder_grid_z` at ``period`` = DiT patch x VAE stride (16 for 2 x 8). Checkerboards,
+      patch seams and decoder fingerprints; ~0-2 when grid-free.
+    * ``clipped_frac``: fraction of pixels with any channel at 0 or 255 (blown highlights, crushed shadows).
+    * ``chroma_p99``: 99th-percentile CIELAB chroma; sRGB primaries reach ~100-130, natural photos sit well
+      below ~80. Catches the high-CFG chroma blowout that clipping alone misses.
+    * ``flat_noise``: median Immerkaer noise sigma (8-bit units) over the flattest quarter of 16 px blocks:
+      speckle / high-frequency noise where the content is smooth. 8-bit quantisation alone gives ~0.3.
+
+    A key is missing when the image is too small or too uniform to measure it.
+    """
+    arr = np.asarray(rgb)
+    out: dict[str, float] = {}
+    z = decoder_grid_z(arr, period)
+    if z is not None:
+        out["grid_z"] = float(z)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        x = arr[..., :3].astype(np.float32)
+        out["clipped_frac"] = float(((x <= 0.0) | (x >= 255.0)).any(axis=-1).mean())
+        out["chroma_p99"] = _chroma_p99(x)
+    blocks = _flat_block_noise(arr)
+    if blocks is not None:
+        sigma, _mean, flat = blocks
+        out["flat_noise"] = float(np.median(sigma[flat]))
+    return out
 
 
 def score_halo(rgb: np.ndarray, max_edges: int = 4000) -> float | None:
