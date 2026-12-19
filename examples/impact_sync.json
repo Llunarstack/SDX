@@ -1,0 +1,9 @@
+{
+  "data_seed": 2718,
+  "model_seeds": [7, 13, 31],
+  "train_families": 64,
+  "test_families": 32,
+  "steps": 120,
+  "batch_size": 32,
+  "learning_rate": 0.01
+}

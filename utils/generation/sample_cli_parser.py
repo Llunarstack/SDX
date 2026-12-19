@@ -1065,7 +1065,109 @@ def build_sample_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--genesis-ops",
         action="store_true",
-        help="Enable genesis operator hooks during sampling (experimental).",
+        help=(
+            "Run Genesis image-spine ops after save (typography / layer export / OCR verify when those "
+            "flags are also set). Marks cond['genesis_ops'] for future checkpoints; does not invent pixels alone."
+        ),
+    )
+    parser.add_argument(
+        "--text-layer",
+        action="append",
+        default=[],
+        metavar="TEXT@x,y,size[,font]",
+        help="Deterministic FreeType text layer (repeatable). Composited after generation.",
+    )
+    parser.add_argument(
+        "--text-layout",
+        type=str,
+        default="",
+        help="JSON file of text layers (list or {layers:[...]}). See docs/genesis/CONTRACTS.md.",
+    )
+    parser.add_argument(
+        "--verify-text",
+        action="store_true",
+        help="OCR-verify composited --text-layer / --text-layout strings after save.",
+    )
+    parser.add_argument(
+        "--sdx-project",
+        type=str,
+        default="",
+        help="Write a .sdx project folder (project.json + layer PNGs) after save when --genesis-objects is set.",
+    )
+    parser.add_argument(
+        "--genesis-objects",
+        type=str,
+        default="",
+        help="ObjectSpace objects.json used to build Neural Layer Engine v0 layers into --sdx-project.",
+    )
+    parser.add_argument(
+        "--genesis-report",
+        type=str,
+        default="",
+        help="Optional path for genesis ops JSON report (default: <out>.genesis.json when ops ran).",
+    )
+    parser.add_argument(
+        "--blender-controls",
+        action="store_true",
+        help="Before sampling, render Blender (or synthetic) depth/normal/pose/seg and inject --control paths.",
+    )
+    parser.add_argument(
+        "--blender-bin",
+        type=str,
+        default="",
+        help="Blender executable (default: SDX_BLENDER / PATH). Missing Blender → synthetic placeholders.",
+    )
+    parser.add_argument(
+        "--blender-out",
+        type=str,
+        default="",
+        help="Directory for Blender control passes (default: <out_stem>_blender next to --out).",
+    )
+    parser.add_argument(
+        "--adaptive-denoise",
+        type=float,
+        default=0.0,
+        metavar="S",
+        help="Genesis spatially adaptive step blend strength (0=off). Extra step hook; not one of the 100 --ideas.",
+    )
+    parser.add_argument(
+        "--visual-proof",
+        action="store_true",
+        help="Compile Blueprint→WorldIR proof checklist and write <out>.proof.json after save (CPU planners).",
+    )
+    parser.add_argument(
+        "--export-ora",
+        type=str,
+        default="",
+        help="After layer export, also write an OpenRaster .ora to this path (needs --genesis-objects).",
+    )
+    parser.add_argument(
+        "--export-psd",
+        type=str,
+        default="",
+        help="After layer export, also write a minimal PSD to this path (needs --genesis-objects).",
+    )
+    parser.add_argument(
+        "--seed-ledger",
+        type=str,
+        default="",
+        help="Append a reproducibility JSONL entry to this path after save.",
+    )
+    parser.add_argument(
+        "--run-manifest",
+        action="store_true",
+        help="Write <out>.run.json with prompt/seed/size fingerprint after save.",
+    )
+    parser.add_argument(
+        "--look",
+        type=str,
+        default="",
+        help="After save, apply a CPU look preset (cinema/sepia/neon/…) to <stem>_<look>.png.",
+    )
+    parser.add_argument(
+        "--immune-scan",
+        action="store_true",
+        help="After save, run Generative Immune heuristics; write <out>.immune.json (CPU).",
     )
     parser.add_argument(
         "--qsilk-micrograin",

@@ -111,10 +111,13 @@ class VideoDiT(nn.Module):
     def _embed(self, x: Tensor, t: Tensor, context: Tensor | None, first_frame_latent: Tensor | None):
         """Patch tokens ``(B, T, N, D)`` with positions, conditioning ``(B, D)``, context tokens (or None), grid."""
         b, c, frames, h, w = x.shape
+        if frames < 1 or min(h, w) < 1 or h % self.patch_size or w % self.patch_size:
+            raise ValueError(f"Expected nonempty frames with height and width divisible by {self.patch_size}")
         if first_frame_latent is not None:
             x = x.clone()
             x[:, :, 0] = first_frame_latent
-        tokens = self.patch_embed(x.reshape(b * frames, c, h, w))
+        # C and T are distinct axes. Flattening directly would group adjacent frames as channels.
+        tokens = self.patch_embed(x.transpose(1, 2).reshape(b * frames, c, h, w))
         _, d, hp, wp = tokens.shape
         tokens = tokens.flatten(2).transpose(1, 2).reshape(b, frames, hp * wp, d)
         # Fixed sin/cos positions: valid for any clip length and resolution, with nothing to train or lose on load.
@@ -178,9 +181,15 @@ def VideoDiT_S_2(**kwargs) -> VideoDiT:
     return VideoDiT(dim=256, depth=6, num_heads=4, patch_size=2, **kwargs)
 
 
+def VideoDiT_XS_2(**kwargs) -> VideoDiT:
+    """Small enough for a complete training and sampling pass on CPU."""
+    return VideoDiT(dim=64, depth=2, num_heads=4, patch_size=2, **kwargs)
+
+
 VideoDiT_models = {
     "VideoDiT-B/2": VideoDiT_B_2,
     "VideoDiT-S/2": VideoDiT_S_2,
+    "VideoDiT-XS/2": VideoDiT_XS_2,
 }
 
 
@@ -198,7 +207,7 @@ class SlotMemoryBank(nn.Module):
         self.norm_s = nn.LayerNorm(dim)
         self.norm_w = nn.LayerNorm(dim)
 
-    def forward(self, tokens: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, tokens: Tensor, *, causal_temporal: bool = False) -> tuple[Tensor, Tensor]:
         """``tokens`` ``(B, T, N, D)`` -> updated tokens and temporally attended slot states ``(B, T, K, D)``."""
         b, t, _, d = tokens.shape
         slots = self.slots[None].expand(b, -1, -1)  # (B, K, D)
@@ -214,7 +223,8 @@ class SlotMemoryBank(nn.Module):
             out_frames.append(frame + w_out)
         # Each slot attends over its own trajectory; the per-frame mean of the result is a light residual.
         st = torch.stack(slot_traj, dim=2).reshape(b * self.num_slots, t, d)
-        st = st + self.temporal(st, st, st, need_weights=False)[0]
+        mask = _causal_mask(t, tokens.device) if causal_temporal else None
+        st = st + self.temporal(st, st, st, need_weights=False, attn_mask=mask)[0]
         stacked = st.reshape(b, self.num_slots, t, d).permute(0, 2, 1, 3)
         tokens_out = torch.stack(out_frames, dim=1) + 0.15 * stacked.mean(dim=2, keepdim=True)
         return tokens_out, stacked
@@ -299,7 +309,7 @@ class PermanentVideoDiT(VideoDiT):
         for bi, block in enumerate(self.blocks):
             tokens = self._attend_context(block(tokens, cond, causal_temporal=causal_temporal), ctx_tokens)
             if (bi + 1) % self.permanence_every == 0 and bank_i < len(self.slot_banks):
-                tokens, slot_states = self.slot_banks[bank_i](tokens)
+                tokens, slot_states = self.slot_banks[bank_i](tokens, causal_temporal=causal_temporal)
                 bank_i += 1
         out = self._unpatchify(tokens, cond, hp, wp)
         if not return_slots:
@@ -325,7 +335,12 @@ def PermanentVideoDiT_B_2(**kwargs) -> PermanentVideoDiT:
     return PermanentVideoDiT(dim=384, depth=12, num_heads=6, patch_size=2, num_slots=12, **kwargs)
 
 
+def PermanentVideoDiT_XS_2(**kwargs) -> PermanentVideoDiT:
+    return PermanentVideoDiT(dim=64, depth=2, num_heads=4, patch_size=2, num_slots=4, permanence_every=1, **kwargs)
+
+
 PermanentVideoDiT_models = {
+    "PermanentVideoDiT-XS/2": PermanentVideoDiT_XS_2,
     "PermanentVideoDiT-S/2": PermanentVideoDiT_S_2,
     "PermanentVideoDiT-B/2": PermanentVideoDiT_B_2,
 }
@@ -337,6 +352,7 @@ __all__ = [
     "PermanentVideoDiT",
     "permanence_consistency_loss",
     "PermanentVideoDiT_S_2",
+    "PermanentVideoDiT_XS_2",
     "PermanentVideoDiT_B_2",
     "PermanentVideoDiT_models",
 ]

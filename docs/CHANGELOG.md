@@ -4,6 +4,77 @@ Release notes, newest first. Each version keeps its full notes followed by the s
 
 ---
 
+## SDX v15 (in progress on `release/v15`) — Genesis Image Spine
+
+Source branch work toward **executable visual intelligence** for still images. Docs brand remains v14 until a tagged v15.0.0; this section records what landed.
+
+### What's new (Phase 0–1)
+
+- **Phase 0 audit:** [docs/genesis/](genesis/README.md) — honest inventory, contracts, Phase 0–2 roadmap.
+- **World contracts (`utils/world/`):** `WorldObject`, `LayerStack`, `GenerationTransaction`, `.sdx` project v0 save/load.
+- **Surface Typography Engine:** FreeType/Pillow text layers (`--text-layer`, `--text-layout`); OCR verify hook.
+- **Neural Layer Engine v0:** ObjectSpace masks → RGBA layers + shadow dependency dirty flags; export to `.sdx`.
+- **Blender adapter:** optional headless passes (depth/normal/pose/seg); synthetic placeholders when Blender is missing.
+- **`--genesis-ops`:** real dispatcher (typography / layers / verify) instead of a cond-flag-only stub.
+- **CLI:** `python -m scripts.tools genesis {typography,layers,blender,project-info}`.
+
+### Wave 2 (continued)
+
+- **Visual Compiler v0 / proof:** Blueprint → WorldIR + requirement checklist (`--visual-proof`).
+- **Contact shadows + layer regen:** deterministic shadows; ObjectSpace MDM argv for one object.
+- **ORA export + HVE router:** OpenRaster writer; tool routing (typography/blender/regen/…).
+- **`--adaptive-denoise`:** spatial step blend (separate from the fixed 100 `--ideas`).
+- **Counterfactual scaffold:** synthetic one-change image families for causal curriculum prototypes.
+
+### Waves 3–6 (continued without pause)
+
+- Backtracking, Style/Motion/Acoustic/Object DNA, video temporal memory, AudioDiT scaffold (untrained)
+- Immune scan, event graph, thought tokens, constraints, multi-hypothesis, instruction set
+- Conservation metrics, brushstrokes, geometry programs, curriculum, mistake bank, offscreen causes
+- Creative intent, semantic compute, provenance graph, responsive aspect
+- Living inventory: [docs/genesis/INVENTORY.md](genesis/INVENTORY.md)
+
+### Waves 7–11 (continued)
+
+- Asset library, decision VCS, product mode, environment aging, infinite canvas
+- Relight, search-replace, ArtBench rubric
+- Minimal PSD writer; Photopea adapter (`blocked-by-tool` without CDP)
+- Differentiable soft layout compiler scaffold; AudioDiT training hooks; creative council heuristics
+
+### Waves 12–40 (continued)
+
+- Material/Film/Lighting/Emotion DNA + DNA bundle; face lock; storyboard→timeline; continuity
+- NWOS session, depth layer order, color manage, batch/aspect export, attention/smart crop
+- Scene graph, seed ledger, region memory, mask algebra, constraint solver, beat sheet
+- Frame pack, stem router, loudness, chroma key, histogram match, edges, negatives bank
+- Sample CLI: `--export-psd`, `--seed-ledger`; genesis CLI subcommands expanded
+- Finishing chain, DOF/motion blur/parallax, LUTs, polish/beats CLI, NMS, resize ladder, manifests
+- Waves 41–109: looks, idea index, run manifests, job queue, batch-look, hash trees, GIF/sprites, path sandbox, FS LRU, tooling helpers
+- Waves 110–140: look CLI wiring, center crop / ensure_dir, AudioDiT spectrogram batches + mel + Griffin–Lim invert, AudioDiT cond bias, frame continuity audit, onset/silence helpers, letterbox, `genesis audio-smoke` / `continuity`
+- Waves 141–174: AudioDiT Euler/CFG sample, flow/hold/frame-hash video audits, shot timing, DNA validate, project diff/layer hash, audio fade/mix/resample/stereo/normalize, mask grow, tile grid, prompt budget, capability scan, `genesis audio-sample`
+- Waves 175–200: scene-cuts CLI, AudioDiT checkpoints, Lab ΔE, poster/thumbnail grids, aspect helpers, run locks, fingerprints, weight parse, glow masks, diff heatmaps, atomic JSON
+- Waves 201–219: palette swap, audio trim/interleave/sine/MIDI, fit contain/cover, ping-pong/repeat, CFG schedules, bounded dict, mirror tile, UTC stamps
+- Waves 220–238: auto-contrast, CSV prompts, stride/reverse frames, stack h/v, dB gain, hole fill, kv store, desaturate, ZCR, human_bytes, `audio-sample --cfg`
+- Waves 239–250: aspect crop, envelope follower, luma curves, multiply/screen/overlay/add blends, soft/hard clip, chunked/dedupe, loop_count
+- Waves 251–260: subtract/darken/lighten/dodge/burn/hard-light blends, RMS dBFS, pan law, flatten_dict, fade_io, even_sample
+- Waves 261–274: soft-light/difference/exclusion/average blends, bitcrush, noise gate, DC block, deep_merge/pick/omit, grain overlay, drop_first/last
+- Waves 275–300: more Photoshop blends, oscillator/noise fixtures (sine/square/tri/saw/white/pink/brown), lerp/remap/smoothstep, `grainy`/`mono` looks
+- Waves 301–310: phoenix/freeze blends, click/impulse, log-mag collate, heat LUT, silence pad, deg/rad/sign/saturate helpers
+- Waves 311–322: stamp/xor/and/or blends, AM/FM/ring mod, mix_db, zip frames, fract/mod/almost_equal
+- Waves 323–330: not/median/min/max blends, tremolo/vibrato/chorus, step/pow2 helpers
+- Waves 331–341: geometric/harmonic blends, echo, one-pole LPF/HPF, allpass, soft dodge/burn, wrap01/isfinite
+- Waves 342–352: linear/hard light-dodge-burn, phaser/flanger/distortion/compressor, grain extract, minmax/mid
+- Waves 353–361: grain merge, limiter/expander/gate, divide blend, avg/sum/prod helpers
+- Waves 362–370: luminosity/color blends, sidechain, wet/dry, variance/stdev/median, RMS dB normalize
+- Waves 371–379: hue/sat/value blends, FX chain/bypass/gain, percentile/IQR/mode
+- Waves 380–391: dissolve/behind/clear blends, stereo width/balance/mid-side, range_/clip01/isnan
+- Waves 392–400: Porter-Duff src/dst/atop, swap LR, audio length, copysign/fabs — **400 genesis test files**
+- Waves 401–417: more Porter-Duff ops, channels/peak/rms/crest, fmax/fmin/fma/cbrt/remainder
+
+No claim of superiority vs commercial generators; measure with `bench ablate`.
+
+---
+
 ## SDX Version Comparison
 
 ### v1 → v14 at a glance

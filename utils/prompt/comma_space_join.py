@@ -1,0 +1,11 @@
+"""Join tokens with ', '."""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+from utils.prompt.strip_tokens import strip_tokens
+
+
+def comma_space_join(parts: Sequence[str]) -> str:
+    return ", ".join(strip_tokens(parts))

@@ -1,5 +1,6 @@
 """DiT-family architectures. ``DiT_models_text`` maps every ``--model`` name to its constructor."""
 
+from .audio_dit import AudioDiT, build_tiny_audio_dit
 from .dit import DiT_models
 from .dit_text import DiT_models_text as _dit_text_models
 from .dit_text import HybridDiT_models
@@ -12,4 +13,4 @@ DiT_models_text: dict = {
     **SuperiorViT_models,
 }
 
-__all__ = ["DiT_models", "DiT_models_text"]
+__all__ = ["AudioDiT", "DiT_models", "DiT_models_text", "build_tiny_audio_dit"]

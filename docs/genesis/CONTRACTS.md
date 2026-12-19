@@ -1,0 +1,143 @@
+# SDX Genesis — Shared Contracts (v0)
+
+Canonical Python implementations live in [`utils/world/`](../../utils/world/).
+JSON shapes below are the on-disk / IPC contract. Fields may grow; unknown keys must be ignored by readers.
+
+Schema version field: `"schema": "sdx.world.v0"`.
+
+## WorldObject
+
+Persistent identity for one semantic entity in a still (or later, a world).
+
+```json
+{
+  "schema": "sdx.world.v0",
+  "id": "obj_000",
+  "semantic_class": "character",
+  "label": "person",
+  "bbox": [10, 20, 200, 400],
+  "mask_ref": "masks/obj_000.png",
+  "material_tags": ["skin", "fabric"],
+  "locks": ["identity", "geometry"],
+  "uncertainty": 0.15,
+  "relations": [{"type": "occludes", "target": "obj_001"}],
+  "meta": {}
+}
+```
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| id | string | yes | Stable within a project |
+| semantic_class | string | yes | e.g. character, prop, text, background |
+| label | string | no | Human / detector label |
+| bbox | [x0,y0,x1,y1] | no | Pixel coords |
+| mask_ref | string | no | Path relative to project root |
+| material_tags | string[] | no | |
+| locks | string[] | no | identity, geometry, color, material, position, texture |
+| uncertainty | number 0–1 | no | |
+| relations | object[] | no | |
+| meta | object | no | Extension bag |
+
+`meta` keys with an owner (readers that do not know a key ignore it):
+
+| Key | Owner | Shape | Meaning |
+|-----|-------|-------|---------|
+| pose | `pipelines/scene_edit.py` | `{"x": m, "z": m, "radius": m}` | Sphere resting on the floor (centre height = radius). x right, z away from the camera |
+| rgb | `pipelines/scene_edit.py` | `[r, g, b]`, 0–255 | Albedo for the deterministic renderer |
+| sound | `pipelines/scene_edit.py` | bool | Emits a noise burst seeded by the CRC32 of `id` |
+
+When `pose` is present, `bbox` is written back from it by the camera projection, so the 2D box cannot disagree with the 3D pose.
+
+## Layer
+
+One independently editable plane (raster + metadata).
+
+```json
+{
+  "id": "layer_character",
+  "name": "Character",
+  "kind": "semantic",
+  "object_id": "obj_000",
+  "rgba_ref": "layers/layer_character.png",
+  "opacity": 1.0,
+  "visible": true,
+  "z_index": 10,
+  "locks": [],
+  "deps": ["layer_shadow"],
+  "dirty_deps": false
+}
+```
+
+`kind` values in v0: `semantic`, `background`, `typography`, `shadow`, `reflection`, `adjustment`, `latent`.
+
+## LayerStack
+
+```json
+{
+  "schema": "sdx.world.v0",
+  "width": 1024,
+  "height": 1024,
+  "layers": [ "...Layer..." ]
+}
+```
+
+Composite rule (v0): bottom-to-top alpha over in `z_index` ascending order; invisible layers skipped.
+
+## GenerationTransaction
+
+```json
+{
+  "schema": "sdx.world.v0",
+  "id": "tx_001",
+  "target": "obj_000",
+  "operation": "change_material",
+  "payload": {"material": "leather"},
+  "protected": ["identity", "camera", "background"],
+  "expected_effects": ["appearance"],
+  "status": "open",
+  "verification": null,
+  "rollback": null
+}
+```
+
+Statuses: `open` → `verified` | `failed` → `committed` | `rolled_back`.
+
+## SdxProjectV0 (`.sdx` directory or zip)
+
+A project is a folder (or zip of the same layout):
+
+```
+project.sdx/
+  project.json
+  rgb.png
+  layers/
+  masks/
+  controls/          # optional depth/normal/pose/seg
+  history/           # optional transaction log
+```
+
+`project.json`:
+
+```json
+{
+  "schema": "sdx.project.v0",
+  "format": "sdx",
+  "version": 0,
+  "prompt": "...",
+  "negative_prompt": "",
+  "seed": 42,
+  "rgb_ref": "rgb.png",
+  "world": { "objects": [] },
+  "layers": { "schema": "sdx.world.v0", "width": 0, "height": 0, "layers": [] },
+  "typography": [],
+  "controls": {},
+  "provenance": {
+    "created_utc": "...",
+    "generator": "sdx",
+    "git_commit": null,
+    "tools": []
+  }
+}
+```
+
+Export targets (v0): flat PNG always; transparent PNG per layer; PSD/ORA deferred (documented as missing until implemented).

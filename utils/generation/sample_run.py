@@ -558,6 +558,73 @@ def after_save(args: Any, plan: Any, metric: str, best: int, finals: list, repor
     if getattr(args, "ocr_fix", False) and plan.expected_texts and n == 1:
         _ocr_repair(args, plan, out_path)
 
+    # Genesis image spine: typography / layers / OCR verify (CPU; no DiT changes).
+    if (
+        bool(getattr(args, "genesis_ops", False))
+        or bool(getattr(args, "visual_proof", False))
+        or getattr(args, "text_layer", None)
+        or str(getattr(args, "text_layout", "") or "").strip()
+        or str(getattr(args, "sdx_project", "") or "").strip()
+        or str(getattr(args, "genesis_objects", "") or "").strip()
+        or str(getattr(args, "export_ora", "") or "").strip()
+        or str(getattr(args, "export_psd", "") or "").strip()
+        or bool(getattr(args, "immune_scan", False))
+    ):
+        try:
+            from utils.generation.genesis_ops import apply_after_save
+
+            apply_after_save(args, out_path)
+        except Exception as e:
+            print(f"genesis ops skipped: {e}", file=sys.stderr)
+    ledger = str(getattr(args, "seed_ledger", "") or "").strip()
+    if ledger:
+        try:
+            from utils.world.seed_ledger import SeedEntry, append_entry
+
+            append_entry(
+                ledger,
+                SeedEntry(
+                    seed=int(getattr(args, "seed", 0) or 0),
+                    prompt=str(getattr(args, "prompt", "") or ""),
+                    negative_prompt=str(getattr(args, "negative_prompt", "") or ""),
+                    width=int(getattr(args, "width", 0) or 0),
+                    height=int(getattr(args, "height", 0) or 0),
+                    steps=int(getattr(args, "steps", 0) or 0),
+                    ckpt=str(getattr(args, "ckpt", "") or ""),
+                    out=str(out_path),
+                ),
+            )
+        except Exception as e:
+            print(f"seed-ledger skipped: {e}", file=sys.stderr)
+    if bool(getattr(args, "run_manifest", False)) or ledger:
+        try:
+            from utils.world.run_manifest import write_run_manifest
+
+            write_run_manifest(out_path, args=args)
+        except Exception as e:
+            print(f"run-manifest skipped: {e}", file=sys.stderr)
+    if str(getattr(args, "look", "") or "").strip():
+        try:
+            from utils.generation.look_cli_args import maybe_apply_look
+
+            looked = maybe_apply_look(args, out_path)
+            if looked is not None:
+                print(f"look applied -> {looked}", file=sys.stderr)
+        except Exception as e:
+            print(f"look skipped: {e}", file=sys.stderr)
+    if bool(getattr(args, "immune_scan", False)):
+        try:
+            from PIL import Image
+
+            from utils.generation.immune import scan_rgb
+
+            rep = scan_rgb(Image.open(out_path))
+            immune_path = out_path.with_suffix(".immune.json")
+            immune_path.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+            print(f"Immune scan: intervene={rep.intervene} alerts={len(rep.alerts)} -> {immune_path}", file=sys.stderr)
+        except Exception as e:
+            print(f"immune-scan skipped: {e}", file=sys.stderr)
+
     shell = str(getattr(args, "face_restore_shell", "") or "").strip()
     if shell:
         try:
@@ -936,13 +1003,26 @@ def _holy_grail_kwargs(args: Any) -> dict:
 
 
 def _idea_stack(args: Any, m: Any) -> Any:
-    """``--ideas``: the run's :class:`utils.ideas.IdeaStack` (``None`` when no idea is enabled)."""
-    if not str(getattr(args, "ideas", "") or "").strip():
-        return None
+    """``--ideas`` plus optional Genesis ``--adaptive-denoise`` step hook."""
     from utils.ideas import idea_stack_from_args
 
-    stack = idea_stack_from_args(args, native=int(getattr(m, "latent_size", 0) or 0))
-    print(f"Ideas: {', '.join(stack.names()) or 'none'}", file=sys.stderr)
+    native = int(getattr(m, "latent_size", 0) or 0)
+    has_ideas = bool(str(getattr(args, "ideas", "") or "").strip())
+    stack = idea_stack_from_args(args, native=native) if has_ideas else None
+    adaptive = float(getattr(args, "adaptive_denoise", 0.0) or 0.0)
+    if adaptive > 0:
+        from utils.generation.adaptive_denoise import inject_adaptive_denoise
+
+        stack = inject_adaptive_denoise(
+            stack,
+            strength=adaptive,
+            seed=int(getattr(args, "seed", 0) or 0),
+            native=native,
+            prompt=str(getattr(args, "prompt", "") or ""),
+        )
+        print(f"Adaptive denoise: strength={adaptive}", file=sys.stderr)
+    if stack:
+        print(f"Ideas: {', '.join(stack.names()) or 'none'}", file=sys.stderr)
     return stack or None
 
 
@@ -1678,6 +1758,15 @@ def _generate(parser: Any, args: Any, argv: list[str], m: Any = None) -> Any:
     expand_presets(args)
     if run_early_exit(args, argv):
         return m
+    if bool(getattr(args, "blender_controls", False)):
+        try:
+            from utils.generation.genesis_ops import prepare_blender_controls
+
+            br = prepare_blender_controls(args)
+            report["blender_controls"] = br.to_dict()
+        except Exception as e:
+            print(f"blender-controls skipped: {e}", file=sys.stderr)
+            report["blender_controls"] = {"errors": [str(e)]}
     if float(getattr(args, "linear_attn_fraction", 0.0) or 0.0) > 0.0:
         from models.attention import set_linear_attention_fraction
 

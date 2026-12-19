@@ -30,6 +30,7 @@ python -m scripts.tools help
 | `make_gallery`, `generate_sdx_architecture_diagram`, `architecture_themes`, `validate_config_json` | `dev/` auxiliary tooling (dispatcher-enabled). |
 | `update_project_structure`, `verify_doc_links`, `clean_repo_artifacts` | `repo/` |
 | `audio_codec_bench` | top-level: codec reconstruction bench, the gate before audio generator training (`--root DIR` of WAVs or the built-in synthetic suite; `--list` shows which neural codecs are runnable). |
+| `genesis` | v15 Genesis spine: typography/layers/blender/proof/ora/psd/council/DNA/aspects/storyboard/… (CPU; see `docs/genesis/`). |
 
 Equivalent module runs (also valid):
 

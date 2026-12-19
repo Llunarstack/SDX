@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -1072,60 +1073,135 @@ def _style_lora_oneshot_main(argv: list[str]) -> int:
 # --- video ---------------------------------------------------------------------------------------------------------
 
 
+class _VideoLatentClips(Dataset):
+    """Read a single latent clip and optional matching text tokens on CPU, once per visit."""
+
+    def __init__(self, directory: Path, context_dim: int):
+        self.paths = sorted(p for p in directory.glob("*.pt") if p.is_file() and not p.name.endswith(".ctx.pt"))
+        paired = [p.with_suffix(".ctx.pt").is_file() for p in self.paths]
+        if any(paired) and not all(paired):
+            raise ValueError("Provide a .ctx.pt sidecar for every video clip or omit all for unconditional training")
+        self.context_dim = context_dim if any(paired) else 0
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    @staticmethod
+    def _read(path: Path) -> torch.Tensor:
+        value = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(value, torch.Tensor) or not value.is_floating_point() or not value.numel():
+            raise ValueError(f"{path}: expected a nonempty floating point tensor")
+        value = value.float()
+        if not torch.isfinite(value).all():
+            raise ValueError(f"{path}: non-finite tensor")
+        return value
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        path = self.paths[idx]
+        clip = self._read(path)
+        if clip.ndim == 5 and clip.shape[0] == 1:
+            clip = clip[0]
+        if clip.ndim != 4 or clip.shape[0] != 4 or clip.shape[-2] % 2 or clip.shape[-1] % 2:
+            raise ValueError(f"{path}: expected (4,T,H,W) with even H and W, got {tuple(clip.shape)}")
+        if not self.context_dim:
+            return clip, torch.empty(0)
+        ctx_path = path.with_suffix(".ctx.pt")
+        ctx = self._read(ctx_path)
+        if ctx.ndim == 3 and ctx.shape[0] == 1:
+            ctx = ctx[0]  # output of encode_prompt_context
+        if ctx.ndim == 1:
+            ctx = ctx[None]
+        if ctx.ndim != 2 or ctx.shape[-1] != self.context_dim:
+            raise ValueError(f"{ctx_path}: expected (D,) or (L,D) with D={self.context_dim}, got {tuple(ctx.shape)}")
+        return clip, ctx
+
+
 def _video_main(argv: list[str]) -> int:
-    """Train VideoDiT on short precomputed latent clips ``(C, T, H, W)`` (.pt files) with flow-matching v2.
-    Without clips in --latents-dir it runs on a synthetic smoke batch."""
+    """Train VideoDiT on .pt clips (4,T,H,W), with optional matching <stem>.ctx.pt text tokens.
+    Use equal clip and context shapes within batches. Without sidecars, train unconditionally."""
     p = argparse.ArgumentParser(prog=f"{_PROG} video", description=_video_main.__doc__)
     p.add_argument("--latents-dir", type=str, required=True, help="Directory of .pt latent clips (C,T,H,W)")
     p.add_argument("--out", type=str, default="results/video_dit/best.pt")
     p.add_argument("--model", type=str, default="PermanentVideoDiT-S/2")
-    p.add_argument("--steps", type=int, default=100, help="Optimizer steps (smoke default)")
+    p.add_argument("--steps", type=int, default=100, help="Optimizer steps")
+    p.add_argument("--seed", type=int, default=0, help="Model initialization, batch shuffling and noise")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--context-dim", type=int, default=768)
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--permanence-weight", type=float, default=0.1, help="Slot-memory consistency loss weight")
-    p.add_argument("--dry-run", action="store_true", help="Build model + one loss step then exit")
+    p.add_argument("--dry-run", action="store_true", help="One step without saving. Allows synthetic input if empty.")
     args = p.parse_args(argv)
 
     from diffusion.flow_matching import flow_matching_per_sample_losses
-    from models.video_dit import permanence_consistency_loss
+    from models.video_dit import PermanentVideoDiT, permanence_consistency_loss
     from pipelines.video.neural_sample import load_video_dit
+    from utils.modeling.checkpoints import atomic_torch_save
 
+    if min(args.steps, args.batch, args.context_dim) < 1:
+        p.error("--steps, --batch and --context-dim must be positive")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        p.error("--lr must be positive and finite")
+    if not math.isfinite(args.permanence_weight) or args.permanence_weight < 0:
+        p.error("--permanence-weight must be nonnegative and finite")
+    directory = Path(args.latents_dir)
+    out = Path(args.out)
+    dataset = _VideoLatentClips(directory, args.context_dim)
+    if not dataset and not args.dry_run:
+        p.error(f"No .pt video clips found in {directory}. Use --dry-run for a synthetic smoke test.")
+    if not args.dry_run and out.resolve().parent == directory.resolve():
+        p.error("--out must be outside --latents-dir to keep checkpoints out of the training set")
+
+    torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    permanent = "Permanent" in str(args.model)
-    model = load_video_dit(
-        None, model_name=args.model, context_dim=args.context_dim, device=device, permanent=permanent
-    )
-    model.train()
+    model = load_video_dit(None, model_name=args.model, context_dim=dataset.context_dim, device=device).train()
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
-    latent_paths = sorted(Path(args.latents_dir).glob("*.pt"))
-    if latent_paths:
-        clips = [torch.load(p, map_location=device, weights_only=True) for p in latent_paths[: args.batch]]
-        x0 = torch.stack([c if c.ndim == 4 else c[0] for c in clips], dim=0).to(device)
+    if dataset:
+        print(f"clips={len(dataset)} context={'sidecars' if dataset.context_dim else 'unconditional'}")
+        batches = DataLoader(dataset, batch_size=args.batch, shuffle=True, generator=torch.Generator().manual_seed(args.seed))
     else:
-        x0 = torch.randn(args.batch, 4, 8, 16, 16, device=device)
-    context = torch.randn(x0.shape[0], args.context_dim, device=device)
+        print("Dry run on synthetic clips, no checkpoint will be written.")
+        batches = [(torch.randn(args.batch, 4, 8, 16, 16), torch.empty(0))]
 
-    for step in range(1 if args.dry_run else max(1, int(args.steps))):
+    iterator = iter(batches)
+    for step in range(1 if args.dry_run else args.steps):
+        batch = next(iterator, None)
+        if batch is None:
+            iterator = iter(batches)
+            batch = next(iterator)
+        x0 = batch[0].to(device)
+        context = batch[1].to(device) if dataset.context_dim else None
         opt.zero_grad(set_to_none=True)
         loss = flow_matching_per_sample_losses(
             model, x0, torch.randn_like(x0), 1000, {"context": context}, logit_normal=True, shift=3.0
         ).mean()
-        if permanent and float(args.permanence_weight) > 0:
+        if isinstance(model, PermanentVideoDiT) and args.permanence_weight > 0:
             # Extra pass on clean latents for slot-trajectory smoothness.
             out = model(x0, torch.zeros(x0.shape[0], device=device), context=context, return_slots=True)
             if isinstance(out, tuple):
                 loss = loss + float(args.permanence_weight) * permanence_consistency_loss(out[1])
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Non-finite video loss at step {step}")
         loss.backward()
         opt.step()
-        if step % 10 == 0 or args.dry_run:
-            print(f"step={step} loss={float(loss):.6f}")
+        if step % 10 == 0 or step + 1 == args.steps:
+            print(f"step={step + 1} loss={loss.item():.6f}")
 
-    out = Path(args.out)
+    if args.dry_run:
+        return 0
     out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": model.state_dict(), "model_name": args.model}, out)
+    atomic_torch_save(
+        {
+            "model": model.state_dict(),
+            "model_name": args.model,
+            "context_dim": dataset.context_dim,
+            "steps": args.steps,
+            "seed": args.seed,
+            "clips": len(dataset),
+        },
+        out,
+    )
     print(f"Wrote {out}")
     return 0
 

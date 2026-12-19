@@ -12,6 +12,7 @@ Also holds what used to be: prompt_ground_graph, video_text_encode, video_image_
 from __future__ import annotations
 
 import functools
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from diffusion.flow_matching import flow_time_to_index
+from diffusion.solvers import build_flow_s_grid
 from utils.safety.minor_guard import is_sexual, require_encodable, require_image_allowed
 
 from pipelines.video.scene import SegmentAssignment, VideoPlan
@@ -32,39 +35,54 @@ from pipelines.video.video_io import save_frame_rgb
 def load_video_dit(
     ckpt: str | Path | None = None,
     *,
-    model_name: str = "VideoDiT-S/2",
-    context_dim: int = 768,
+    model_name: str | None = None,
+    context_dim: int | None = None,
     device: str | torch.device = "cpu",
     permanent: bool = False,
 ) -> torch.nn.Module:
-    if permanent or "Permanent" in model_name:
-        from models.video_dit import PermanentVideoDiT, PermanentVideoDiT_models
+    """Load complete weights or initialize for training/smoke when no path is given.
 
-        factory = PermanentVideoDiT_models.get(model_name)
-        if factory is None:
-            model = PermanentVideoDiT(dim=256, depth=6, num_heads=4, patch_size=2, context_dim=context_dim)
-        else:
-            model = factory(context_dim=context_dim)
-    else:
-        from models.video_dit import VideoDiT, VideoDiT_models
+    Explicit arguments override trainer metadata. Legacy defaults are VideoDiT-S/2 and 768.
+    """
+    from models.video_dit import PermanentVideoDiT_models, VideoDiT_models
 
-        factory = VideoDiT_models.get(model_name)
-        if factory is None:
-            model = VideoDiT(dim=256, depth=6, num_heads=4, patch_size=2, context_dim=context_dim)
-        else:
-            model = factory(context_dim=context_dim)
-    if ckpt and Path(ckpt).is_file():
-        try:
-            state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-            if isinstance(state, dict) and "state_dict" in state:
-                state = state["state_dict"]
-            if isinstance(state, dict) and "model" in state:
-                state = state["model"]
-            model.load_state_dict(state, strict=False)
-        except Exception:
-            # Image DiT ckpts are not VideoDiT — keep random init for dry API smoke.
-            pass
+    state = None
+    if ckpt:
+        path = Path(ckpt)
+        if not path.is_file():
+            raise FileNotFoundError(f"VideoDiT checkpoint not found: {path}")
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(state, dict):
+            raise TypeError(f"Expected VideoDiT checkpoint dictionary: {path}")
+        if model_name is None:
+            model_name = state.get("model_name")
+        if context_dim is None:
+            context_dim = state.get("context_dim")
+        # Accept a raw state dict, a state_dict wrapper or a trainer checkpoint.
+        state = state.get("state_dict", state)
+        if isinstance(state, dict):
+            state = state.get("ema", state.get("model", state))
+        if not isinstance(state, dict):
+            raise TypeError(f"Expected VideoDiT state dictionary: {path}")
+
+    model_name = model_name or "VideoDiT-S/2"
+    if permanent and model_name in VideoDiT_models:
+        model_name = "Permanent" + model_name
+    factory = VideoDiT_models.get(model_name) or PermanentVideoDiT_models.get(model_name)
+    if factory is None:
+        raise ValueError(f"Unknown VideoDiT model: {model_name}")
+    model = factory(context_dim=768 if context_dim is None else context_dim)
+    if state is not None:
+        model.load_state_dict(state, strict=True)
     return model.to(device).eval()
+
+
+def video_timestep_grid(steps: int, *, shift: float = 1.0, num_timesteps: int = 1000) -> list[int]:
+    """Descending training indices. Skip repeated indices after rounding fine grids."""
+    if steps < 1 or num_timesteps < 2 or not np.isfinite(shift) or shift <= 0:
+        raise ValueError("Expected steps >= 1, num_timesteps >= 2 and positive finite shift")
+    grid = build_flow_s_grid("linear", steps, shift=shift)
+    return flow_time_to_index(torch.from_numpy(grid), num_timesteps).unique_consecutive().tolist()
 
 
 @torch.inference_mode()
@@ -80,12 +98,18 @@ def sample_video_latents(
     identity: torch.Tensor | None = None,
     seed: int = 0,
     device: str | torch.device = "cpu",
+    num_timesteps: int = 1000,
+    shift: float = 3.0,
 ) -> torch.Tensor:
     """
     Euler flow-matching denoise of ``(1, C, T, H, W)`` latents.
 
-    Compatible with ``flow_matching`` training; no VAE decode here.
+    The trainer predicts noise minus clean at s = t / (num_timesteps - 1).
+    Integrate from noise (s=1) to clean (s=0), keeping a supplied frame zero fixed.
     """
+    grid = video_timestep_grid(steps, shift=shift, num_timesteps=num_timesteps)
+    if min(frames, height, width) < 1:
+        raise ValueError("Expected positive frames, height and width")
     device = torch.device(device)
     c = int(getattr(model, "in_channels", 4))
     g = torch.Generator(device=device if device.type == "cuda" else "cpu")
@@ -94,7 +118,9 @@ def sample_video_latents(
     if context is not None:
         context = context.to(device)
     if first_frame_latent is not None:
-        first_frame_latent = first_frame_latent.to(device)
+        if first_frame_latent.ndim != 4 or first_frame_latent.shape[0] != 1:
+            raise ValueError("Expected first_frame_latent with shape (1, C, H, W)")
+        first_frame_latent = first_frame_latent.to(x)
         # Match channel/spatial to noise tensor
         if first_frame_latent.shape[-2:] != (height, width):
             first_frame_latent = torch.nn.functional.interpolate(
@@ -106,14 +132,16 @@ def sample_video_latents(
                 first_frame_latent = torch.cat([first_frame_latent, pad], dim=1)
             else:
                 first_frame_latent = first_frame_latent[:, :c]
+        x[:, :, 0] = first_frame_latent
 
     kwargs: dict[str, Any] = {"context": context, "first_frame_latent": first_frame_latent}
     if hasattr(model, "id_bank") and identity is not None:
         kwargs["identity"] = identity.to(device)
-    ts = torch.linspace(0.0, 1.0, steps + 1).tolist()
-    for t0, t1 in zip(ts[:-1], ts[1:], strict=True):
-        v = model(x, torch.full((1,), t0, device=device), **kwargs)
-        x = x + (t1 - t0) * v
+    for t0, t1 in zip(grid[:-1], grid[1:], strict=True):
+        v = model(x, torch.tensor([t0], dtype=torch.long, device=device), **kwargs)
+        x = x + ((t1 - t0) / (num_timesteps - 1)) * v
+        if first_frame_latent is not None:
+            x[:, :, 0] = first_frame_latent
     return x
 
 
@@ -191,13 +219,9 @@ def run_neural_segment(
     # Cap temporal length for untrained smoke
     t_lat = max(4, min(16, target_frames // 2))
 
-    model_name = "PermanentVideoDiT-S/2" if permanent else "VideoDiT-S/2"
-    model = load_video_dit(
-        ckpt or None,
-        device=device,
-        permanent=permanent,
-        model_name=model_name,
-    )
+    model = load_video_dit(ckpt or None, device=device, permanent=permanent)
+    permanent = hasattr(model, "id_bank")
+    model_name = type(model).__name__
     ctx_dim = int(getattr(model.context_proj, "in_features", 768)) if model.context_proj else 768
     model_dim = int(getattr(model, "dim", 256) or 256)
 
@@ -288,6 +312,8 @@ def run_neural_segment(
         "negative_extra": graph.negative_extra,
         "ground_entities": len(graph.entities),
         "engine": "permanent_video_dit" if permanent else "video_dit",
+        "weights": "checkpoint" if ckpt else "random_init",
+        "decoder": "latent_preview",
     }
     return frames, meta
 
@@ -550,7 +576,9 @@ def bind_at_mentions(
 @functools.lru_cache(maxsize=4096)
 def _hash_token(token: str, dim: int) -> torch.Tensor:
     """Deterministic unit-ish vector from a string (CPU)."""
-    h = abs(hash(token.lower().strip())) % (2**31)
+    # Python's hash() is salted per interpreter, breaking precomputed contexts across runs.
+    token_bytes = token.lower().strip().encode("utf-8")
+    h = int.from_bytes(hashlib.sha256(token_bytes).digest()[:4], "big") % (2**31)
     # Expand to dim via LCG
     vals = []
     x = h
